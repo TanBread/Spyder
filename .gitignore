@@ -10,3 +10,4 @@ warm-done.txt
 .vs/
 .idea/
 .DS_Store
+.github/workflows/
