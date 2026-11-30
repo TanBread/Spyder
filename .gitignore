@@ -1,0 +1,12 @@
+# build output
+/target/
+*.pdb
+
+# engine cache artifacts that may appear near sources
+host-pipelines.bin
+warm-done.txt
+
+# editor / os
+.vs/
+.idea/
+.DS_Store
