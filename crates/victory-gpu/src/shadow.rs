@@ -7746,12 +7746,18 @@ pub(crate) fn changes() -> u64 {
 /// of an address too (not just its VA), and the feeder can build the
 /// consumer's map without a single `find`.
 ///
-/// Conservative on purpose (correctness over coverage): a window is kept
-/// only if it sits inside its own shadow's `[start, start + len)` (where
-/// `gpu`'s arithmetic is defined) AND touches no other window — against an
-/// overlap [`find`]'s answer is not ours to promise. A window left out is
-/// a miss: the address stays as the title wrote it and the CPU path runs
-/// exactly as it does today.
+/// Winner-partitioned (2C.1): for every address exactly ONE entry wins
+/// it — the greatest `(start, resource)` at or below it that still
+/// covers it, which is precisely what [`find`] answers (its innermost
+/// walk). The windows are those winning regions: overlapping entries
+/// SPLIT at their boundaries instead of both being dropped — the old
+/// rule discarded every touching pair, which on a title that nests
+/// resources inside heaps cost ~99% of the coverage (the flip's first
+/// session: hits 10-41 against misses 946-4,591). A region whose winner
+/// has NO copy gets no window: `find` would make that copy and answer
+/// with IT, so the address stays a miss — title-shaped words, full CPU
+/// fallback, exactly as before. A range running past a region's end is
+/// refused by the consult (the full search answers spans, as always).
 ///
 /// Cached against [`BUFFERS_CHANGED`]: rebuilt only when the map moves.
 /// The registry lives in the same generation as its windows — a map built
@@ -7782,88 +7788,81 @@ pub(crate) fn range_table() -> RangeTable {
         };
     }
     let map = buffers_read();
-    // (lo, hi, gpu, shadow): the shadow rides along so the registry is
-    // built from the windows that SURVIVE the overlap filter below.
-    let mut found: Vec<(u64, u64, u64, Arc<Shadow>)> = Vec::with_capacity(map.len());
-    // 2B: entries a kept window must NOT touch — buffers with NO copy
-    // yet (`find` would make one and answer with the innermost of
-    // those, never with this window's shadow), and copies whose window
-    // came clipped off their own extent. A consult promises to be
-    // `find`'s answer; this is what makes that promise keepable.
-    let mut others: Vec<(u64, u64)> = Vec::new();
-    for ((start, _), entry) in map.iter() {
-        let (lo_e, hi_e) = (*start, entry.end);
-        if lo_e >= hi_e {
-            continue; // an empty registration overlaps nothing
+    // Every entry in find's own key order — (start, resource) — with
+    // its copy when it has one. Uncopied entries matter too: they WIN
+    // their regions (and get no window: `find` would make the copy
+    // there and answer with IT, never with a neighbour's shadow).
+    let mut keys: Vec<(u64, usize)> = Vec::with_capacity(map.len());
+    let mut ends: Vec<u64> = Vec::with_capacity(map.len());
+    let mut copies: Vec<Option<Arc<Shadow>>> = Vec::with_capacity(map.len());
+    for ((start, res), entry) in map.iter() {
+        if entry.end <= *start {
+            continue; // an empty registration covers nothing
         }
-        match &entry.shadow {
-            Some(shadow) => {
-                // Both agree on: inside the entry AND inside the shadow's
-                // own window (`gpu(addr)` subtracts `start` — undefined
-                // before it).
-                let lo = lo_e.max(shadow.start);
-                let hi = hi_e.min(shadow.start + shadow.len);
-                if lo < hi {
-                    found.push((lo, hi, shadow.gpu(lo), shadow.clone()));
-                    if lo != lo_e || hi != hi_e {
-                        others.push((lo_e, hi_e)); // clipped: guard the rest
-                    }
-                } else {
-                    others.push((lo_e, hi_e));
-                }
-            }
-            None => others.push((lo_e, hi_e)),
-        }
+        keys.push((*start, *res));
+        ends.push(entry.end);
+        copies.push(entry.shadow.clone());
     }
     drop(map);
-    // Sorted by start (the map's own key order) — but equal starts and
-    // overlaps are possible (two resources at one address). Against `find`
-    // those are unanswerable promises: drop every window that touches
-    // another, in either direction, and keep only the provable ones.
-    found.sort_unstable_by_key(|&(lo, _, _, _)| lo);
-    let n = found.len();
-    let mut hi_before = vec![0u64; n];
-    let mut hi = 0u64;
-    for (i, e) in found.iter().enumerate() {
-        hi_before[i] = hi;
-        hi = hi.max(e.1);
+    // 2C.1 WINNER-PARTITION: sweep the starts and ends and give every
+    // stretch of the address space to the one entry that wins it — the
+    // greatest (start, resource) at or below it that still covers it,
+    // which is exactly what `find` answers (its innermost walk).
+    // Overlaps SPLIT at their boundaries instead of both being dropped:
+    // the old rule threw away every touching pair, which on a title that
+    // nests resources inside heaps cost ~99% of the coverage.
+    let mut events: Vec<(u64, u8, usize)> = Vec::with_capacity(keys.len() * 2);
+    for i in 0..keys.len() {
+        events.push((keys[i].0, 1, i)); // the entry starts covering
+        events.push((ends[i], 0, i)); // ... and stops
     }
-    let mut lo_after = vec![u64::MAX; n];
-    let mut lo = u64::MAX;
-    for i in (0..n).rev() {
-        lo_after[i] = lo;
-        lo = lo.min(found[i].0);
-    }
-    // The `others` list, sorted by start with the running max of ends:
-    // "does any entry starting before this window ends reach past its
-    // start" — one binary search and one comparison per window.
-    others.sort_unstable_by_key(|&(lo, _)| lo);
-    let mut reach: Vec<u64> = Vec::with_capacity(others.len());
-    let mut top = 0u64;
-    for &(_, hi_e) in &others {
-        top = top.max(hi_e);
-        reach.push(top);
-    }
-    let kept: Vec<(u64, u64, u64, Arc<Shadow>)> = found
-        .into_iter()
-        .enumerate()
-        .filter(|(i, e)| {
-            if !(e.0 >= hi_before[*i] && e.1 <= lo_after[*i]) {
-                return false;
+    events.sort_unstable_by_key(|&(pos, kind, _)| (pos, kind));
+    let mut active: BTreeMap<(u64, usize), usize> = BTreeMap::new();
+    let mut regions: Vec<(usize, u64, u64)> = Vec::new(); // (winner, from, to)
+    let mut cur = 0u64;
+    let mut at = 0usize;
+    while at < events.len() {
+        let pos = events[at].0;
+        // The stretch [cur, pos) belongs to whoever won it — the
+        // greatest key still covering (started, not yet ended).
+        // Adjacent stretches of the SAME winner merge (an entry carved
+        // in two by a neighbour ending stays one window).
+        if cur < pos
+            && let Some((_, &winner)) = active.last_key_value()
+        {
+            match regions.last_mut() {
+                Some(last) if last.0 == winner && last.2 == cur => last.2 = pos,
+                _ => regions.push((winner, cur, pos)),
             }
-            let at = others.partition_point(|&(lo, _)| lo < e.1);
-            at == 0 || reach[at - 1] <= e.0
-        })
-        .map(|(_, e)| e)
-        .collect();
-    // The registry, in window order: the kernel's index is this position.
-    let mut shadows: Vec<Arc<Shadow>> = Vec::with_capacity(kept.len());
-    let entries: Vec<(u64, u64, u64, u32)> = kept
+        }
+        cur = pos;
+        while at < events.len() && events[at].0 == pos {
+            let (_, kind, i) = events[at];
+            if kind == 0 {
+                active.remove(&keys[i]);
+            } else {
+                active.insert(keys[i], i);
+            }
+            at += 1;
+        }
+    }
+    // The registry, in window order: the kernel's index is this
+    // position. A region whose winner has no copy is skipped (a miss:
+    // title-shaped words, full CPU fallback); a region clipped by its
+    // own copy's range is clipped (where gpu()'s arithmetic is defined).
+    let mut shadows: Vec<Arc<Shadow>> = Vec::with_capacity(regions.len());
+    let entries: Vec<(u64, u64, u64, u32)> = regions
         .into_iter()
-        .map(|(lo, hi, gpu, shadow)| {
-            let at = shadows.len() as u32;
-            shadows.push(shadow);
-            (lo, hi, gpu, at)
+        .filter_map(|(winner, from, to)| {
+            let shadow = copies[winner].as_ref()?;
+            let lo = from.max(shadow.start);
+            let hi = to.min(shadow.start + shadow.len);
+            if lo >= hi {
+                return None;
+            }
+            let idx = shadows.len() as u32;
+            shadows.push(shadow.clone());
+            Some((lo, hi, shadow.gpu(lo), idx))
         })
         .collect();
     cache.0 = generation;
@@ -7967,6 +7966,27 @@ pub(crate) fn publish(map: Option<Arc<ChunkMap>>) -> Published {
     Published
 }
 
+/// 2C.1's sight: what the consult did since the last read —
+/// `[asked, served, refused: generation moved, refused: past the
+/// window, refused: not in the map]`. Asked counts consults with a map
+/// published; nothing published (the normal between-walks state) is not
+/// counted.
+static CONSULT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const ASKED: usize = 0;
+const SERVED: usize = 1;
+const STALE: usize = 2;
+const PAST: usize = 3;
+const ABSENT: usize = 4;
+
+/// The consult's counters since the last call (each swapped to zero).
+pub(crate) fn consult_counts() -> [u64; 5] {
+    let mut out = [0u64; 5];
+    for (i, c) in CONSULT.iter().enumerate() {
+        out[i] = c.swap(0, Ordering::Relaxed);
+    }
+    out
+}
+
 /// 2B: the published map, consulted before the full search — that
 /// search was 126-600 ms a frame (the emit probe's number). Refused,
 /// falling through to the search exactly as before, when: nothing is
@@ -7979,18 +7999,32 @@ fn mapped(address: u64, len: u64) -> Option<Arc<Shadow>> {
     CHUNK_MAP.with(|m| {
         let m = m.borrow();
         let map = m.as_ref()?;
+        CONSULT[ASKED].fetch_add(1, Ordering::Relaxed);
         if changes() != map.generation {
+            CONSULT[STALE].fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let end = address.checked_add(len.max(1))?;
-        let at = map.entries.binary_search_by_key(&address, |e| e.0).ok()?;
+        let Some(end) = address.checked_add(len.max(1)) else {
+            CONSULT[PAST].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let Ok(at) = map.entries.binary_search_by_key(&address, |e| e.0) else {
+            CONSULT[ABSENT].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
         let (_, window_end, shadow) = &map.entries[at];
         if end > *window_end {
+            CONSULT[PAST].fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let out = shadow.clone();
         std::sync::atomic::fence(Ordering::SeqCst);
-        (changes() == map.generation).then_some(out)
+        if changes() != map.generation {
+            CONSULT[STALE].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        CONSULT[SERVED].fetch_add(1, Ordering::Relaxed);
+        Some(out)
     })
 }
 
@@ -8099,6 +8133,44 @@ mod chunk_map_consult_tests {
         );
         unregister(2, inner);
         unregister(1, start as u64);
+    }
+
+    /// 2C: overlapping COPIED buffers SPLIT at the boundary instead of
+    /// both being dropped — each stretch has exactly one window, and it
+    /// belongs to the innermost entry, which is `find`'s answer. (The
+    /// old rule dropped both windows of every touching pair — ~99% of
+    /// the coverage went with them on this title's nested heaps.)
+    #[test]
+    fn overlapping_copies_split_their_windows() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 96 << 10; // one allocation, two overlapping views
+        // SAFETY: private committed test pages kept alive for the registered Shadows.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let a_lo = base as u64;
+        let b_lo = a_lo + (32 << 10);
+        let b_hi = a_lo + LEN as u64;
+        register(1, a_lo, 64 << 10);
+        register(2, b_lo, b_hi - b_lo);
+        // Make both copies (the ask inside each; innermost wins).
+        let _a = find(a_lo + (16 << 10), 64).expect("a's copy");
+        let _b = find(b_lo + (8 << 10), 64).expect("b's copy");
+        let table = range_table();
+        let mine: Vec<(u64, u64)> = table
+            .entries
+            .iter()
+            .map(|&(lo, hi, _, _)| (lo, hi))
+            .filter(|(lo, hi)| *lo >= a_lo && *hi <= b_hi)
+            .collect();
+        // Split exactly at the boundary: A keeps [base, base+32K), B
+        // keeps [base+32K, base+96K) — two windows, neither dropped.
+        assert_eq!(
+            mine,
+            vec![(a_lo, b_lo), (b_lo, b_hi)],
+            "overlaps split instead of both being dropped"
+        );
+        unregister(1, a_lo);
+        unregister(2, b_lo);
     }
 }
 

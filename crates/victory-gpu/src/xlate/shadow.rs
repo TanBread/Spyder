@@ -248,6 +248,21 @@ fn worker(rx: Receiver<Arc<Pending>>) {
                     let next = payload_table(crate::shadow::range_table());
                     match r.set_table(&next.entries, &masks) {
                         Ok(()) => {
+                            // 2C's sight: how big the table actually is —
+                            // logged on steps of 128 windows (refreshes
+                            // can run every batch while copies are made).
+                            static LOGGED: AtomicU64 = AtomicU64::new(u64::MAX);
+                            let len = next.entries.len() as u64;
+                            let last = LOGGED.load(Ordering::Relaxed);
+                            if last == u64::MAX || (len as i64 - last as i64).abs() >= 128 {
+                                LOGGED.store(len, Ordering::Relaxed);
+                                tracing::info!(
+                                    "xlate: table refreshed - {} windows ({} KB), generation {}",
+                                    len,
+                                    len * 32 / 1024,
+                                    at
+                                );
+                            }
                             windows = next;
                             table_gen = at;
                         }

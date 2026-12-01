@@ -930,12 +930,21 @@ pub(crate) fn line(frames: f64) {
     if probe_on() {
         let ns: Vec<u64> = PROBE.iter().map(|p| p.swap(0, Relaxed)).collect();
         let ms = |i: usize| ns[i] as f64 / 1_000_000.0 / frames.max(1.0);
+        // 2C.1: what the consult did this interval (shadow.rs's
+        // counters, swapped to zero) — coverage, in the same line as
+        // the find time it exists to remove.
+        let c = crate::shadow::consult_counts();
         tracing::info!(
-            "emit probe (VICTORY_EMIT_PROBE): find {:.1} ms, refresh {:.1} ms, ei-resolve {:.1} ms, ei-body {:.1} ms a frame",
+            "emit probe (VICTORY_EMIT_PROBE): find {:.1} ms, refresh {:.1} ms, ei-resolve {:.1} ms, ei-body {:.1} ms a frame; consult asked {:.0}, served {:.0} (refused: stale {:.0}, past-window {:.0}, absent {:.0})",
             ms(P_FIND),
             ms(P_REFRESH),
             ms(P_EI_RESOLVE),
-            ms(P_EI_BODY)
+            ms(P_EI_BODY),
+            c[0],
+            c[1],
+            c[2],
+            c[3],
+            c[4]
         );
     }
     let raw: Vec<u64> = PHASES.iter().map(|p| p.swap(0, Relaxed)).collect();

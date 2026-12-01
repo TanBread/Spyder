@@ -7,8 +7,9 @@ Symptom (session `victory-nvidia-play-20261201-052316`): host heap (census
 accounting, direct VirtualAlloc, uploads/lists, title copies/shadows, texture
 pipeline) converged on the answers below.
 
-**Sequencing (user's): memory/VRAM work happens AFTER the four wire pieces
-(2B, 2C, 3B, 3C). This document is the target list for that pass.**
+**Sequencing (user's): memory/VRAM work happens AFTER the GPUT build pieces
+(phase 2: 2A, 2B, 2D, 2E under the naming scheme locked in
+`ops/CURRENT-STATE.md`). This document is the target list for phase 3B.**
 
 ## What the capped number IS (and is not)
 

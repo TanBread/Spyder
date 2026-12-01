@@ -1,5 +1,26 @@
 # CURRENT STATE — post-compaction handoff (2026-11-29 ~12:30)
 
+## NAMING SCHEME (locked 2026-12-01) — use these codes in all commits/docs
+
+`<number><letter>`: **number = phase (kind of work), letter = the step or
+iteration within it.** A major release moves the number up and restarts the
+letter at A (never a bare number — always `5A`, not `5`). Letters run A–Z
+within a phase: they count build steps during development AND post-release
+fix batches alike (4A released → its fix rounds are 4B, 4C, …). No dot
+versions, ever.
+
+| Phase | Meaning | Pieces |
+|---|---|---|
+| **1** | Foundation (build the road) | 1A shadow · 1B wire · 1C oracle + window format — all done |
+| **2** | GPUT (GPU does the translation) | 2A consumer contract ✅ · 2B the flip ✅ · 2C coverage · 2D feed coalesce + idle gate · 2E execute-indirect offload |
+| **3** | Proof (bugging & testing) | 3A deadline (`late=0`) · 3B memory stabilization (the leak report's pass) · 3C cross-machine soak |
+| **4** | Ship | 4A beta exe (its later fix batches: 4B, 4C, …) |
+
+Old → new (total mapping; old names live only here): `A→1A · B1→1B · A2→1C ·
+2B→2A · 2C→2B · 2C.1→2C · 3C→2D · 3B→2E · D→3A · E→4A`.
+Rules: a piece never changes its code; a phase opens only when the previous
+one closes; the parked memory/VRAM pass is **3B**.
+
 ## Where things stand
 - GAME RUNS on `C:\Users\green\Desktop\GTA6.Xbox.v1.0.2.1-CYBERLEEK\victory.exe` =
   **pristine .29.02 source build** (14.9 MB, built 11:14) + launcher band-aid.
