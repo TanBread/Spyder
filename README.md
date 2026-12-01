@@ -132,16 +132,6 @@ translation profiler (phase split of the 491 ms) · churn stage-2 sorter.
 prefix-scan (the 0.093 ms bench shape) · persistent staging (no per-quantum
 Map/Unmap).
 
----
-
-## Build & test
-
-```sh
-cargo build --release -p victory     # → target\release\spyder.exe
-cargo test  --workspace               # full suite (975+ in victory-gpu)
-cargo test -p victory-gpu --lib xlate # the pipeline's own tests
-```
-
 ## Switches (kill switches — default OFF keeps boots safe)
 
 | Switch | Default | Meaning |
