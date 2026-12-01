@@ -980,6 +980,55 @@ mod tests {
         assert!(cpu_stats.misses >= 2, "at least the two known misses");
     }
 
+    /// 2C's PAYLOAD FORM: the table with gpu == start (what the flip
+    /// uploads). The words come out TITLE-SHAPED — byte-identical to the
+    /// input, which is what every handler needs (`write32` casts them to
+    /// host pointers, views resolve through `find`) — while the side
+    /// stream carries the REAL shadow indices. The same windows with
+    /// real gpu bases redirect, which is the contrast that makes the
+    /// point: the payload form is what lets the flip be a flip.
+    #[test]
+    fn the_payload_form_keeps_the_words_title_shaped() {
+        let real = vec![
+            (0x1000_0000u64, 0x1001_0000, 0x9000_0000, 0u32),
+            (0x2000_0000, 0x2001_0000, 0xA000_0000, 1u32),
+        ];
+        let payload: Vec<(u64, u64, u64, u32)> =
+            real.iter().map(|&(lo, hi, _, idx)| (lo, hi, lo, idx)).collect();
+        let masks = real_masks();
+        let mut rw = Rewriter::new().expect("rewrite device");
+        rw.set_table(&payload, &masks).expect("payload table");
+        let chunks = vec![vec![
+            7 | (2 << 16), 5, 0x1000_0010, // VIEW: masked arg, in window 0
+            23 | (4 << 16), 0x2000_0020, 42, 0, 0, // WRITE32: masked arg, in window 1
+            19 | (4 << 16), 0xDEAD_0001, 1, 2, 3, // COPY_MEMORY: both masked args miss
+        ]];
+        let (got, got_shadows, gpu_stats) = rw.run(&chunks).expect("run");
+        let (want, want_shadows, cpu_stats) = rewrite_cpu(&chunks, &payload, &masks);
+        // THE POINT: title-shaped — the words are the input, unchanged...
+        assert_eq!(got[0], chunks[0], "payload form: words unchanged (title-shaped)");
+        assert_identical(&got, &want, "payload form");
+        // ...while the side stream is REAL: hits resolve to their
+        // window's index, misses and headers carry nothing.
+        assert_shadows_identical(&got_shadows, &want_shadows, "payload form");
+        assert_eq!(got_shadows[0][0], NO_SHADOW, "headers carry nothing");
+        assert_eq!(got_shadows[0][2], 0, "hit in window 0 carries index 0");
+        assert_eq!(got_shadows[0][4], 1, "hit in window 1 carries index 1");
+        assert_eq!(got_shadows[0][9], NO_SHADOW, "miss carries nothing");
+        assert_eq!(got_shadows[0][10], NO_SHADOW, "miss carries nothing");
+        assert_eq!(gpu_stats, cpu_stats, "tally");
+        assert_eq!(cpu_stats.hits, 2, "two hits");
+        assert_eq!(cpu_stats.misses, 2, "two misses");
+
+        // The contrast: the SAME windows with real gpu bases redirect
+        // the payload — which is exactly what the handlers cannot take,
+        // and why the flip uploads the payload form instead.
+        rw.set_table(&real, &masks).expect("real table");
+        let (redirected, _, _) = rw.run(&chunks).expect("run");
+        assert_eq!(redirected[0][2], 0x9000_0010, "real gpu bases redirect");
+        assert_eq!(redirected[0][4], 0xA000_0020, "real gpu bases redirect");
+    }
+
     /// Fuzz: random frames, several seeds, GPU == CPU every word.
     #[test]
     fn random_frames_rewrite_byte_identically() {

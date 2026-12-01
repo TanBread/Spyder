@@ -138,6 +138,33 @@ fn sender() -> &'static Option<SyncSender<Arc<Pending>>> {
     })
 }
 
+/// Whether the flip runs (`VICTORY_XLATE_TABLE=1`): the kernel searches
+/// the REAL window table — real hits, real shadow indices, the maps go
+/// live and `find` leaves the hot path. Off (default): the empty table,
+/// identity payload — exactly the path as it was. Read once.
+fn flip_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_XLATE_TABLE"))
+}
+
+/// 2C's PAYLOAD FORM: the window table with the GPU field set to the
+/// window's own start. The kernel's rewrite then computes `g + (w - s)`
+/// with `g == s` — words come out TITLE-SHAPED (what every handler
+/// needs: `write32` casts them to host pointers, views resolve through
+/// `find`, copies/waits/syncs read title memory) while the search and
+/// the shadow-index side stream are completely real. True title->GPU
+/// redirection of the payload is a later emit redesign, not this flip.
+fn payload_table(windows: crate::shadow::RangeTable) -> crate::shadow::RangeTable {
+    crate::shadow::RangeTable {
+        entries: windows
+            .entries
+            .into_iter()
+            .map(|(lo, hi, _, idx)| (lo, hi, lo, idx))
+            .collect(),
+        shadows: windows.shadows,
+    }
+}
+
 /// The feed worker: bulk work, off the frame's cores. Batches arriving
 /// chunks (fixed cost is per dispatch), runs GPU + CPU reference over the
 /// batch, and fills every pending with the answer. A dead GPU fills with
@@ -146,20 +173,38 @@ fn sender() -> &'static Option<SyncSender<Arc<Pending>>> {
 fn worker(rx: Receiver<Arc<Pending>>) {
     crate::cores::keep_off_the_frames_cores("xlate-feed");
     let masks = real_masks();
-    // 2B: the table's generation — read BEFORE the registry snapshot, so
-    // a change during the build refuses the maps (never serves them).
-    // The table fed to the kernel stays EMPTY until the flip (identity
-    // payload): with it empty no index resolves, no map is built, and
-    // every consult falls back to the full search — inert by construction.
-    let table_gen = crate::shadow::changes();
-    let windows = crate::shadow::range_table();
+    // 2C — THE FLIP (`VICTORY_XLATE_TABLE=1`): the kernel searches the
+    // REAL window table. Off (default): the empty table, identity
+    // payload — exactly the path as it was.
+    let flipped = flip_on();
+    // The generation the UPLOADED table corresponds to — read BEFORE
+    // the snapshot, so a change during the build refuses the maps
+    // rather than ever serving them (2B's contract: the label is never
+    // newer than the content it names).
+    let gen_before = crate::shadow::changes();
+    let real = crate::shadow::range_table();
     tracing::info!(
-        "xlate: range table {} windows ({} KB) - payload stays identity until A2 flips",
-        windows.entries.len(),
-        windows.entries.len() * 24 / 1024
+        "xlate: range table {} windows ({} KB) - {}",
+        real.entries.len(),
+        real.entries.len() * 32 / 1024,
+        if flipped {
+            "FLIPPED: real resolution, payload stays title-shaped (VICTORY_XLATE_TABLE=1)"
+        } else {
+            "payload stays identity until VICTORY_XLATE_TABLE=1"
+        }
     );
+    // What check() must use — THE UPLOADED PAIR, exactly: empty when
+    // the flip is off (identity, as before), the real windows in
+    // payload form when it is on. Words, side stream, and maps all read
+    // this one pair, so they can never disagree with each other.
+    let mut windows = if flipped {
+        payload_table(real)
+    } else {
+        crate::shadow::RangeTable::default()
+    };
+    let mut table_gen = gen_before;
     let mut rw: Option<Rewriter> = match Rewriter::new() {
-        Ok(mut r) => match r.set_table(&[], &masks) {
+        Ok(mut r) => match r.set_table(&windows.entries, &masks) {
             Ok(()) => Some(r),
             Err(e) => {
                 tracing::error!("xlate: table upload failed: {e:?}");
@@ -191,7 +236,29 @@ fn worker(rx: Receiver<Arc<Pending>>) {
             }
         }
         match &mut rw {
-            Some(r) => check(r, &masks, &windows, table_gen, &batch),
+            Some(r) => {
+                // 2C: follow the map's movement — one atomic load per
+                // batch, rebuild + re-upload only when it moved. The
+                // (table, generation) pair travels together: a failed
+                // upload keeps the OLD pair, so words (payload form is
+                // identity either way) and maps (the generation refuses
+                // any table that cannot back them) always agree.
+                if flipped && crate::shadow::changes() != table_gen {
+                    let at = crate::shadow::changes();
+                    let next = payload_table(crate::shadow::range_table());
+                    match r.set_table(&next.entries, &masks) {
+                        Ok(()) => {
+                            windows = next;
+                            table_gen = at;
+                        }
+                        Err(e) => {
+                            TALLY.errors.fetch_add(1, Ordering::Relaxed);
+                            report(&format!("table refresh failed, keeping the uploaded pair: {e:?}"));
+                        }
+                    }
+                }
+                check(r, &masks, &windows, table_gen, &batch);
+            }
             None => {
                 for p in &batch {
                     p.give_original();
@@ -208,11 +275,13 @@ fn worker(rx: Receiver<Arc<Pending>>) {
 /// (`fed`), the original when they are not (the fallback). Counters move
 /// BEFORE the give, so a translator waking on `give` sees a true count.
 ///
-/// 2B adds two things here: the SIDESTREAM ORACLE (the shadow indices
-/// must equal the CPU reference's word for word — GPU output is GPU
-/// output, and a wrong index would be a wrong shadow) and THE MAP (the
-/// side stream plus the same-generation registry, built without one
-/// search of `BUFFERS`, carried by the pending to the walker).
+/// 2B added the SIDESTREAM ORACLE (the shadow indices must equal the CPU
+/// reference's word for word — a wrong index would be a wrong shadow)
+/// and THE MAP (the side stream plus the same-generation registry,
+/// built without one search of `BUFFERS`, carried by the pending to the
+/// walker). 2C points the reference at `table` — THE UPLOADED PAIR — so
+/// with the flip on it checks the real resolution, and with it off it
+/// checks identity, exactly as before.
 fn check(
     rw: &mut Rewriter,
     masks: &[u64],
@@ -225,7 +294,7 @@ fn check(
     let gpu = rw.run(&words);
     let gpu_us = t0.elapsed().as_micros() as u64;
     let t1 = Instant::now();
-    let (want, want_shadows, want_stats) = rewrite_cpu(&words, &[], masks);
+    let (want, want_shadows, want_stats) = rewrite_cpu(&words, &table.entries, masks);
     let ref_us = t1.elapsed().as_micros() as u64;
     TALLY.gpu_us.fetch_add(gpu_us, Ordering::Relaxed);
     TALLY.ref_us.fetch_add(ref_us, Ordering::Relaxed);
@@ -552,8 +621,8 @@ mod tests {
         let g1 = crate::shadow::changes();
         if g1 == g0 {
             assert_eq!(a.entries, b.entries, "same generation: the same windows back");
+            assert_eq!(a.shadows.len(), b.shadows.len(), "the registry rides along");
         }
-        assert_eq!(a.shadows.len(), b.shadows.len(), "the registry rides along");
         for w in a.entries.windows(2) {
             assert!(w[0].0 < w[0].1, "windows are real: {w:?}");
             assert!(
@@ -616,5 +685,61 @@ mod tests {
             crate::shadow::ChunkMap::build(42, &words, &bad, &table).is_none(),
             "an index the registry does not know: no map"
         );
+    }
+
+    /// 2C's flip, end to end through check(): a real copy in the real
+    /// range table, uploaded in PAYLOAD FORM — the chunk is FED with
+    /// its words title-shaped (handlers unchanged), the side stream
+    /// resolves for real, and the map builds naming THE copy (2B's
+    /// machinery, switched on by the table alone).
+    #[test]
+    fn the_flip_feeds_a_chunk_and_builds_its_map() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 64 << 10;
+        // SAFETY: private committed test pages kept alive for the registered Shadow.
+        let start = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(start, 0);
+        crate::shadow::register(0xF110, start as u64, LEN as u64);
+        let shadow = crate::shadow::find(start as u64, 64).expect("a copy");
+        let generation = crate::shadow::changes();
+        let real = crate::shadow::range_table();
+        let at = start as u64 + 16;
+        assert!(
+            real.entries.iter().any(|&(lo, hi, _, _)| lo <= at && at < hi),
+            "the copy's window is in the real table"
+        );
+        let payload = payload_table(real);
+        let masks = real_masks();
+        let mut rw = Rewriter::new().expect("rewrite device");
+        rw.set_table(&payload.entries, &masks).expect("payload table");
+
+        let chunk = vec![7u64 | (2 << 16), 5, at];
+        let fed_before = TALLY.fed.load(Ordering::Relaxed);
+        let maps_before = TALLY.maps.load(Ordering::Relaxed);
+        let batch: Vec<Arc<Pending>> = vec![Arc::new(Pending::new(chunk.clone()))];
+        check(&mut rw, &masks, &payload, generation, &batch);
+
+        // FED, and the words are the input — title-shaped payload.
+        assert_eq!(
+            batch[0].result_or_original(),
+            chunk,
+            "payload form: the fed words are the chunk itself"
+        );
+        assert!(TALLY.fed.load(Ordering::Relaxed) >= fed_before + 1, "the chunk was fed");
+        // The side stream resolved, so the map built.
+        assert!(TALLY.maps.load(Ordering::Relaxed) >= maps_before + 1, "the map built");
+        // And the map names THE copy, at the uploaded generation.
+        let fed = Fed::Waiting(batch[0].clone());
+        let map = fed.chunk_map().expect("the pending carries the map");
+        assert_eq!(map.generation, generation, "built at the uploaded generation");
+        let entry = map
+            .entries
+            .iter()
+            .find(|e| e.0 == at)
+            .expect("the address is in the map");
+        assert!(Arc::ptr_eq(&entry.2, &shadow), "the map names THE copy");
+        assert!(at < entry.1, "the window's end bounds a consult");
+
+        crate::shadow::unregister(0xF110, start as u64);
     }
 }

@@ -86,9 +86,11 @@ $setArgs = @('play',
     # NOTE: temporary frame-rate dip (double work) until Step B flips.
     # Remove this line to return to normal behavior instantly.
     '--set', 'VICTORY_XLATE=1',
-    # EMIT PROBE (2B's design input): one session with this tells us where
-    # emit time goes (find/refresh vs execute_indirect's clamp). Remove
-    # after the measurement session.
-    '--set', 'VICTORY_EMIT_PROBE=1')
+    # EMIT PROBE: the flip's proof - find must collapse from 126-600 ms
+    # a frame. Remove after the measurement session.
+    '--set', 'VICTORY_EMIT_PROBE=1',
+    # 2C THE FLIP: the kernel searches the REAL window table - real
+    # resolution, real maps, payload stays title-shaped. Off = identity.
+    '--set', 'VICTORY_XLATE_TABLE=1')
 if ($GameArgs -and $GameArgs.Count) { $setArgs += $GameArgs }
 & $VictoryExe @setArgs

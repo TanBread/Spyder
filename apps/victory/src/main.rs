@@ -657,7 +657,7 @@ fn main() -> Result<()> {
             "--set",
             "VICTORY_EMIT_PROBE=1",
             "--set",
-            "VICTORY_PROCESS_HEAPS=1",
+            "VICTORY_XLATE_TABLE=1",
         ])
     } else {
         Cli::parse()
