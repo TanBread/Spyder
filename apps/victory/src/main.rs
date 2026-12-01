@@ -617,9 +617,45 @@ fn main() -> Result<()> {
             return Ok(());
         }
     }
-    // Started with nothing after its name (a double click): play.
+    // Started with nothing after its name (a double click): play with the
+    // rig this fork is tuned and tested with — the same --set list
+    // `victory-slam.ps1` passes (display truth, frames-in-flight, compare
+    // budget, card awake, frame line), plus the Step A shadow exam
+    // (VICTORY_XLATE=1: the pipeline runs beside the real translator and
+    // byte-compares; remove that one line to play without the exam).
+    // With arguments, nothing changes: what is typed is what runs.
     let bare = std::env::args_os().len() == 1;
-    let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
+    let cli = if bare && cfg!(windows) {
+        println!("quick launch: play + this fork's tuned rig (VICTORY_XLATE=1, Step A shadow exam)");
+        Cli::parse_from([
+            "victory",
+            "play",
+            "--set",
+            "VICTORY_NATIVE_SIZE=2560x1440",
+            "--set",
+            "VICTORY_DISPLAY_MODE=2560x1440",
+            "--set",
+            "VICTORY_PAINTED_EVERY=4",
+            "--set",
+            "VICTORY_FRAMES_IN_FLIGHT=2",
+            "--set",
+            "VICTORY_RELAY_TIMING=1",
+            "--set",
+            "VICTORY_CARD_METER=1",
+            "--set",
+            "VICTORY_CARD_METER_PIPELINES=1",
+            "--set",
+            "VICTORY_QUEUE_GAPS=1",
+            "--set",
+            "VICTORY_CARD_AWAKE=turns",
+            "--set",
+            "VICTORY_LAZY_COMPARE_MB=8",
+            "--set",
+            "VICTORY_XLATE=1",
+        ])
+    } else {
+        Cli::parse()
+    };
     // Play puts its settings into the environment and names its log file
     // before anything else is set up.
     #[cfg(windows)]

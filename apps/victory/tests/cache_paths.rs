@@ -8,7 +8,7 @@ fn warming_an_empty_folder_uses_the_configured_cache() {
     let input = tmp.path().join("empty");
     fs::create_dir(&input).unwrap();
 
-    let mut warm = Command::new(env!("CARGO_BIN_EXE_victory"));
+    let mut warm = Command::new(env!("CARGO_BIN_EXE_spyder"));
     warm.current_dir(tmp.path())
         .args(["translate", "--warm", "all"])
         .arg(input)
