@@ -74,6 +74,7 @@ ByteAddressBuffer masks : register(t2);
 ByteAddressBuffer dirs  : register(t3);
 RWByteAddressBuffer output : register(u0);
 RWByteAddressBuffer stats  : register(u1);
+RWByteAddressBuffer idxs   : register(u2);
 cbuffer P : register(b0) { uint chunk_count; uint table_len; uint mask_len; uint pad; };
 
 [numthreads(64, 1, 1)]
@@ -90,6 +91,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint hhi = input.Load(i * 8u + 4u);
         output.Store(i * 8u, hlo);
         output.Store(i * 8u + 4u, hhi);
+        idxs.Store(i * 4u, 0xffffffffu);
         uint op = hlo & 0xffffu;
         uint argc = (hlo >> 16) | (hhi << 16);
         i += 1u;
@@ -106,23 +108,27 @@ void main(uint3 id : SV_DispatchThreadID) {
             bool is_addr = false;
             if (k < 32u) is_addr = (mlo & (1u << k)) != 0u;
             else if (k < 64u) is_addr = (mhi & (1u << (k - 32u))) != 0u;
+            uint sidx = 0xffffffffu;
             if (is_addr) {
-                // The window table: (start, end, gpu_start) sorted by
-                // start. Upper-bound for the last window starting at or
+                // The window table: (start, end, gpu_start, shadow
+                // index) — 32 bytes a stride — sorted by start.
+                // Upper-bound for the last window starting at or
                 // before va, then the range check: va < end. The answer
-                // is gpu_start + (va - start), as (hi, lo) words.
+                // is gpu_start + (va - start), as (hi, lo) words; the
+                // window's shadow index rides along to the side stream
+                // (2B: the feeder builds the consumer's map from it).
                 uint l = 0u;
                 uint r = table_len;
                 while (l < r) {
                     uint mid = (l + r) >> 1;
-                    uint slo = table.Load(mid * 24u);
-                    uint shi = table.Load(mid * 24u + 4u);
+                    uint slo = table.Load(mid * 32u);
+                    uint shi = table.Load(mid * 32u + 4u);
                     if (shi > hi || (shi == hi && slo > lo)) { r = mid; }
                     else { l = mid + 1u; }
                 }
                 bool found = false;
                 if (l > 0u) {
-                    uint c = (l - 1u) * 24u;
+                    uint c = (l - 1u) * 32u;
                     uint elo = table.Load(c + 8u);
                     uint ehi = table.Load(c + 12u);
                     if (hi < ehi || (hi == ehi && lo < elo)) {
@@ -137,6 +143,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                         uint alo = glo + dlo;
                         lo = alo;
                         hi = ghi + dhi + ((alo < glo) ? 1u : 0u);
+                        sidx = table.Load(c + 24u);
                         found = true;
                     }
                 }
@@ -144,6 +151,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
             output.Store(i * 8u, lo);
             output.Store(i * 8u + 4u, hi);
+            idxs.Store(i * 4u, sidx);
             i += 1u;
         }
     }
@@ -199,6 +207,10 @@ pub(crate) struct Rewriter {
     input: Option<ID3D12Resource>,
     output: Option<ID3D12Resource>,
     readback: Option<ID3D12Resource>,
+    /// 2B's side stream: one shadow index per word position (the kernel
+    /// writes it beside the rewrite; `NO_SHADOW` where nothing resolved).
+    idxs: Option<ID3D12Resource>,
+    idxs_readback: Option<ID3D12Resource>,
     dirs: Option<ID3D12Resource>,
     stats: Option<ID3D12Resource>,
     stats_readback: Option<ID3D12Resource>,
@@ -206,11 +218,20 @@ pub(crate) struct Rewriter {
     masks: Option<ID3D12Resource>,
     cap_words: u64,
     cap_chunks: u64,
+    cap_idxs: u64,
     cap_table: u64,
     cap_masks: u64,
     table_entries: u32,
     mask_ops: u32,
 }
+
+/// What the side stream carries at a word position that resolved to no
+/// shadow: the address missed the table (or was not an address at all).
+pub(crate) const NO_SHADOW: u32 = u32::MAX;
+
+/// Bytes per window-table entry: start(8) + end(8) + gpu start(8) +
+/// shadow index(4) + pad(4) — the kernel's 32-byte stride.
+const TABLE_STRIDE: u64 = 32;
 
 fn buffer(
     device: &ID3D12Device,
@@ -283,7 +304,7 @@ impl Rewriter {
         .map_err(|_| Error::Device("compile"))?;
 
         // Root layout: b0 constants(4), t0 input, t1 table, t2 masks,
-        // t3 dirs, u0 output, u1 stats.
+        // t3 dirs, u0 output, u1 stats, u2 shadow indices.
         let params = [
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -335,6 +356,13 @@ impl Rewriter {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
                     Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 2, RegisterSpace: 0 },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
@@ -397,6 +425,8 @@ impl Rewriter {
             input: None,
             output: None,
             readback: None,
+            idxs: None,
+            idxs_readback: None,
             dirs: None,
             stats: None,
             stats_readback: None,
@@ -404,6 +434,7 @@ impl Rewriter {
             masks: None,
             cap_words: 0,
             cap_chunks: 0,
+            cap_idxs: 0,
             cap_table: 0,
             cap_masks: 0,
             table_entries: 0,
@@ -412,20 +443,20 @@ impl Rewriter {
     }
 
     /// The address table + op masks (the L2-resident lookup structures,
-    /// rule #7). A window table: `(start, end, gpu start)` sorted by start
-    /// and non-overlapping — both the kernel's window search and
-    /// [`rewrite_cpu`] rely on it (the accessor in `shadow.rs` builds
-    /// exactly this shape, conservatively).
+    /// rule #7). A window table: `(start, end, gpu start, shadow index)`
+    /// sorted by start and non-overlapping, 32 bytes a stride — both the
+    /// kernel's window search and [`rewrite_cpu`] rely on it (the
+    /// accessor in `shadow.rs` builds exactly this shape, conservatively).
     pub(crate) fn set_table(
         &mut self,
-        table: &[(u64, u64, u64)],
+        table: &[(u64, u64, u64, u32)],
         masks: &[u64],
     ) -> Result<(), Error> {
         debug_assert!(
             table.windows(2).all(|w| w[0].1 <= w[1].0),
             "window table must be sorted and non-overlapping"
         );
-        let table_bytes = (table.len() as u64 * 24).max(256);
+        let table_bytes = (table.len() as u64 * TABLE_STRIDE).max(256);
         if self.cap_table < table_bytes {
             self.table = Some(buffer(&self.device, table_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE)?);
             self.cap_table = table_bytes;
@@ -435,11 +466,13 @@ impl Rewriter {
             self.masks = Some(buffer(&self.device, mask_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE)?);
             self.cap_masks = mask_bytes;
         }
-        let mut tb = Vec::with_capacity(table.len() * 24);
-        for &(lo, hi, gpu) in table {
+        let mut tb = Vec::with_capacity(table.len() * TABLE_STRIDE as usize);
+        for &(lo, hi, gpu, idx) in table {
             tb.extend_from_slice(&lo.to_le_bytes());
             tb.extend_from_slice(&hi.to_le_bytes());
             tb.extend_from_slice(&gpu.to_le_bytes());
+            tb.extend_from_slice(&idx.to_le_bytes());
+            tb.extend_from_slice(&[0u8; 4]); // stride pad (the kernel reads +24)
         }
         let mut mb = Vec::with_capacity(masks.len() * 8);
         for &m in masks {
@@ -467,6 +500,19 @@ impl Rewriter {
             self.readback =
                 Some(buffer(&self.device, need_words, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE)?);
             self.cap_words = need_words;
+        }
+        // 2B's side stream: one u32 shadow index per word position.
+        let need_idxs = (words * 4).max(256);
+        if self.cap_idxs < need_idxs {
+            self.idxs = Some(buffer(
+                &self.device,
+                need_idxs,
+                D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )?);
+            self.idxs_readback =
+                Some(buffer(&self.device, need_idxs, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE)?);
+            self.cap_idxs = need_idxs;
         }
         let need_chunks = (chunks * 8).max(256);
         if self.cap_chunks < need_chunks {
@@ -497,13 +543,15 @@ impl Rewriter {
     }
 
     /// THE CALCULATION over whole chunks: flat input + per-chunk dirs in,
-    /// rewritten words + stats out. Order preserved (in-place map).
+    /// rewritten words + the shadow-index side stream + stats out. Order
+    /// preserved (in-place map); the side stream is one `u32` per word
+    /// position (`NO_SHADOW` where nothing resolved), split per chunk.
     pub(crate) fn run(
         &mut self,
         chunks: &[Vec<u64>],
-    ) -> Result<(Vec<Vec<u64>>, Stats), Error> {
+    ) -> Result<(Vec<Vec<u64>>, Vec<Vec<u32>>, Stats), Error> {
         if chunks.is_empty() {
-            return Ok((Vec::new(), Stats::default()));
+            return Ok((Vec::new(), Vec::new(), Stats::default()));
         }
         let total: usize = chunks.iter().map(|c| c.len()).sum();
         let mut words: Vec<u64> = Vec::with_capacity(total);
@@ -543,8 +591,10 @@ impl Rewriter {
             let dirs_res = self.dirs.as_ref().unwrap();
             let output = self.output.as_ref().unwrap();
             let stats = self.stats.as_ref().unwrap();
+            let idxs = self.idxs.as_ref().ok_or(Error::Device("idxs"))?;
             let readback = self.readback.as_ref().unwrap();
             let stats_readback = self.stats_readback.as_ref().unwrap();
+            let idxs_readback = self.idxs_readback.as_ref().ok_or(Error::Device("idxs readback"))?;
 
             self.list.SetComputeRootSignature(&self.root);
             self.list.SetComputeRoot32BitConstant(0, chunks.len() as u32, 0);
@@ -557,6 +607,7 @@ impl Rewriter {
             self.list.SetComputeRootShaderResourceView(4, dirs_res.GetGPUVirtualAddress());
             self.list.SetComputeRootUnorderedAccessView(5, output.GetGPUVirtualAddress());
             self.list.SetComputeRootUnorderedAccessView(6, stats.GetGPUVirtualAddress());
+            self.list.SetComputeRootUnorderedAccessView(7, idxs.GetGPUVirtualAddress());
             self.list.Dispatch((chunks.len() as u32).div_ceil(64).max(1), 1, 1);
 
             // UAV writes must be visible to the copies (explicit barrier —
@@ -585,12 +636,13 @@ impl Rewriter {
                     }),
                 },
             };
-            self.list.ResourceBarrier(&[to_copy(output), to_copy(stats)]);
+            self.list.ResourceBarrier(&[to_copy(output), to_copy(stats), to_copy(idxs)]);
             self.list.CopyBufferRegion(readback, 0, output, 0, (total as u64 * 8).min(self.cap_words));
             self.list.CopyBufferRegion(stats_readback, 0, stats, 0, (chunks.len() as u64 * 8).min(self.cap_chunks));
+            self.list.CopyBufferRegion(idxs_readback, 0, idxs, 0, (total as u64 * 4).min(self.cap_idxs));
             // Back to COMMON so the NEXT pass gets the implicit promotion
             // again (COPY_SOURCE -> UAV is not a legal promotion).
-            self.list.ResourceBarrier(&[to_common(output), to_common(stats)]);
+            self.list.ResourceBarrier(&[to_common(output), to_common(stats), to_common(idxs)]);
             self.list.Close().ok();
         }
 
@@ -608,6 +660,13 @@ impl Rewriter {
         for c in out_bytes.chunks_exact(8) {
             out_words.push(u64::from_le_bytes(c.try_into().expect("8-byte word")));
         }
+        // 2B's side stream: one shadow index per word position, same
+        // fence, same split — the map's raw material.
+        let idx_bytes = readback_bytes(self.idxs_readback.as_ref().unwrap(), total * 4)?;
+        let mut idx_words: Vec<u32> = Vec::with_capacity(total);
+        for c in idx_bytes.chunks_exact(4) {
+            idx_words.push(u32::from_le_bytes(c.try_into().expect("4-byte index")));
+        }
         let stats_bytes = readback_bytes(self.stats_readback.as_ref().unwrap(), chunks.len() * 8)?;
         let mut stats = Stats::default();
         for c in stats_bytes.chunks_exact(8) {
@@ -620,12 +679,14 @@ impl Rewriter {
 
         // Split the flat output back into chunks (dirs order = input order).
         let mut out_chunks = Vec::with_capacity(chunks.len());
+        let mut shadow_chunks = Vec::with_capacity(chunks.len());
         let mut at = 0usize;
         for c in chunks {
             out_chunks.push(out_words[at..at + c.len()].to_vec());
+            shadow_chunks.push(idx_words[at..at + c.len()].to_vec());
             at += c.len();
         }
-        Ok((out_chunks, stats))
+        Ok((out_chunks, shadow_chunks, stats))
     }
 
     /// Leg 1 -> leg 4 in one call: claim Ready slots, run the calculation
@@ -678,27 +739,33 @@ impl Rewriter {
                 }
             }
         }
-        ran
+        // pump's contract predates 2B's side stream: words + tally only.
+        ran.map(|(words, _shadows, stats)| (words, stats))
     }
 }
 
 /// THE ORACLE'S CPU SIDE: the same calculation, plainly in Rust. The GPU's
-/// output must equal this, byte for byte, on every input — that equality
-/// is what the tests below assert (and what a live `VICTORY_XLATE_ORACLE`
-/// mode will assert in-game once wired, step 18).
+/// output must equal this, byte for byte, on every input — words AND the
+/// 2B shadow-index side stream — that equality is what the tests below
+/// assert (and what a live `VICTORY_XLATE_ORACLE` mode will assert
+/// in-game once wired, step 18).
 ///
 /// Contracts: `table` sorted by start, windows non-overlapping (the
 /// accessor in `shadow.rs` builds exactly that; see module docs).
 #[allow(dead_code)] // used by tests now; the live oracle uses it at wiring
 pub(crate) fn rewrite_cpu(
     chunks: &[Vec<u64>],
-    table: &[(u64, u64, u64)],
+    table: &[(u64, u64, u64, u32)],
     masks: &[u64],
-) -> (Vec<Vec<u64>>, Stats) {
+) -> (Vec<Vec<u64>>, Vec<Vec<u32>>, Stats) {
     let mut out_chunks = Vec::with_capacity(chunks.len());
+    let mut shadow_chunks = Vec::with_capacity(chunks.len());
     let mut stats = Stats::default();
     for chunk in chunks {
         let mut out = chunk.clone();
+        // One shadow index per word position: NO_SHADOW everywhere the
+        // kernel writes it — headers, non-address args, missed addresses.
+        let mut sh = vec![NO_SHADOW; chunk.len()];
         let mut i = 0usize;
         while i < chunk.len() {
             let header = chunk[i];
@@ -713,12 +780,14 @@ pub(crate) fn rewrite_cpu(
                 if k < 64 && (mask >> k) & 1 == 1 {
                     // The kernel's search, in Rust: the last window whose
                     // start <= w, then the range check (w < end); the
-                    // answer is gpu_start + (w - start).
-                    let at = table.partition_point(|&(s, _, _)| s <= w);
+                    // answer is gpu_start + (w - start), and the window's
+                    // shadow index rides the side stream.
+                    let at = table.partition_point(|&(s, _, _, _)| s <= w);
                     if at > 0 {
-                        let (s, e, g) = table[at - 1];
+                        let (s, e, g, idx) = table[at - 1];
                         if w < e {
                             w = g + (w - s);
+                            sh[i] = idx;
                             stats.hits += 1;
                         } else {
                             stats.misses += 1;
@@ -733,8 +802,9 @@ pub(crate) fn rewrite_cpu(
             }
         }
         out_chunks.push(out);
+        shadow_chunks.push(sh);
     }
-    (out_chunks, stats)
+    (out_chunks, shadow_chunks, stats)
 }
 
 #[cfg(test)]
@@ -768,12 +838,17 @@ mod tests {
     }
 
     /// Sorted, non-overlapping window table — one exact-match window
-    /// (start, start + 1) per key: the kernel's format.
-    fn gen_table(rng: &mut Rng, n: usize) -> Vec<(u64, u64, u64)> {
+    /// (start, start + 1) per key: the kernel's format. The shadow index
+    /// is the entry's own position, so any stride or offset bug in the
+    /// kernel surfaces as the wrong index in the side stream.
+    fn gen_table(rng: &mut Rng, n: usize) -> Vec<(u64, u64, u64, u32)> {
         let mut keys: Vec<u64> = (0..n).map(|_| rng.next() >> 1).collect();
         keys.sort_unstable();
         keys.dedup();
-        keys.into_iter().map(|k| (k, k + 1, rng.next())).collect()
+        keys.into_iter()
+            .enumerate()
+            .map(|(i, k)| (k, k + 1, rng.next(), i as u32))
+            .collect()
     }
 
     /// (op, argc) pool: real address-carrying ops + plain no-address ops.
@@ -794,7 +869,7 @@ mod tests {
     /// A frame of complete records in ~1024-word chunks (the hand-over
     /// size), `target` requests total. Address args hit the table ~70% of
     /// the time (misses exercise the fallback counter).
-    fn gen_frame(rng: &mut Rng, table: &[(u64, u64, u64)], target: usize) -> Vec<Vec<u64>> {
+    fn gen_frame(rng: &mut Rng, table: &[(u64, u64, u64, u32)], target: usize) -> Vec<Vec<u64>> {
         let masks = real_masks();
         let mut chunks: Vec<Vec<u64>> = Vec::new();
         let mut cur: Vec<u64> = Vec::new();
@@ -837,14 +912,28 @@ mod tests {
         }
     }
 
+    /// The shadow-index side stream must match word for word too: it is
+    /// GPU output as much as the rewritten word is (2B's oracle — the
+    /// feeder builds the consumer's map from it, so a wrong index is a
+    /// wrong shadow, not just a wrong number).
+    fn assert_shadows_identical(got: &[Vec<u32>], expected: &[Vec<u32>], label: &str) {
+        assert_eq!(got.len(), expected.len(), "{label}: shadow chunk count");
+        for (i, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(g.len(), e.len(), "{label}: shadow chunk {i} length");
+            for (j, (gw, ew)) in g.iter().zip(e.iter()).enumerate() {
+                assert_eq!(gw, ew, "{label}: shadow chunk {i} word {j} ({gw} vs {ew})");
+            }
+        }
+    }
+
     /// A hand-built stream hitting every interesting path at once:
     /// address hit, address miss, unmasked op, op beyond the mask table,
     /// header-only record, mask bit at position ≥ 32.
     #[test]
     fn a_crafted_stream_rewrites_byte_identically() {
         let table = vec![
-            (0x1000_0000, 0x1000_0001, 0x9000_0000),
-            (0x2000_0000, 0x2000_0001, 0xA000_0000),
+            (0x1000_0000, 0x1000_0001, 0x9000_0000, 0u32),
+            (0x2000_0000, 0x2000_0001, 0xA000_0000, 1u32),
         ];
         let mut masks = real_masks();
         masks[30] = (1u64 << 40) | 1; // op 30: arg0 AND arg40 are addresses
@@ -868,17 +957,25 @@ mod tests {
             99 | (1 << 16), 0x1000_0000,
         ];
         let chunks = vec![chunk];
-        let (expected, cpu_stats) = rewrite_cpu(&chunks, &table, &masks);
+        let (expected, want_shadows, cpu_stats) = rewrite_cpu(&chunks, &table, &masks);
 
         let mut rw = Rewriter::new().expect("rewrite device");
         rw.set_table(&table, &masks).expect("table");
-        let (got, gpu_stats) = rw.run(&chunks).expect("run");
+        let (got, got_shadows, gpu_stats) = rw.run(&chunks).expect("run");
         assert_identical(&got, &expected, "crafted");
+        assert_shadows_identical(&got_shadows, &want_shadows, "crafted");
         assert_eq!(gpu_stats, cpu_stats, "hit/miss tally must match");
         // The rewrite actually happened (not a no-op pass):
         //   [0]=hdr [1]=slot [2]=addr(hit) [3]=hdr [4]=addr(miss) [5]=value
         assert_eq!(expected[0][2], 0x9000_0000, "hit arg rewritten");
         assert_eq!(expected[0][4], 0xDEAD_BEEF, "miss arg untouched");
+        // The side stream says WHICH shadow: index 0 for the hit,
+        // NO_SHADOW for the miss, for the non-address slot, and for every
+        // header — the map's raw material, pinned to its semantics here.
+        assert_eq!(want_shadows[0][2], 0, "hit arg carries its window's shadow index");
+        assert_eq!(want_shadows[0][4], NO_SHADOW, "miss arg carries nothing");
+        assert_eq!(want_shadows[0][1], NO_SHADOW, "non-address arg carries nothing");
+        assert_eq!(want_shadows[0][0], NO_SHADOW, "header carries nothing");
         assert!(cpu_stats.hits >= 2, "at least the two known hits");
         assert!(cpu_stats.misses >= 2, "at least the two known misses");
     }
@@ -893,9 +990,10 @@ mod tests {
             let masks = real_masks();
             rw.set_table(&table, &masks).expect("table");
             let frame = gen_frame(&mut rng, &table, 400);
-            let (expected, cpu_stats) = rewrite_cpu(&frame, &table, &masks);
-            let (got, gpu_stats) = rw.run(&frame).expect("run");
+            let (expected, want_shadows, cpu_stats) = rewrite_cpu(&frame, &table, &masks);
+            let (got, got_shadows, gpu_stats) = rw.run(&frame).expect("run");
             assert_identical(&got, &expected, &format!("seed {seed}"));
+            assert_shadows_identical(&got_shadows, &want_shadows, &format!("seed {seed}"));
             assert_eq!(gpu_stats, cpu_stats, "seed {seed}: tally");
             assert!(cpu_stats.hits > 0, "seed {seed}: fuzz must exercise hits");
             assert!(cpu_stats.misses > 0, "seed {seed}: fuzz must exercise misses");
@@ -907,7 +1005,7 @@ mod tests {
     #[test]
     fn edge_records_rewrite_byte_identically() {
         let mut rw = Rewriter::new().expect("rewrite device");
-        let table1 = vec![(0xAAAA_0000_0000_0001, 0xAAAA_0000_0000_0002, 0xBBBB_0000_0000_0001)];
+        let table1 = vec![(0xAAAA_0000_0000_0001, 0xAAAA_0000_0000_0002, 0xBBBB_0000_0000_0001, 0u32)];
         let masks = {
             let mut m = real_masks();
             m[30] = u64::MAX; // every position an address (incl. ≥ 64 gate)
@@ -930,19 +1028,24 @@ mod tests {
             vec![vec![30 | (1 << 16), 0xAAAA_0000_0000_0001]], // single hit
         ];
         for (f, frame) in frames.iter().enumerate() {
-            let (expected, cpu_stats) = rewrite_cpu(frame, &table1, &masks);
-            let (got, gpu_stats) = rw.run(frame).expect("run");
+            let (expected, want_shadows, cpu_stats) = rewrite_cpu(frame, &table1, &masks);
+            let (got, got_shadows, gpu_stats) = rw.run(frame).expect("run");
             assert_identical(&got, &expected, &format!("edge frame {f}"));
+            assert_shadows_identical(&got_shadows, &want_shadows, &format!("edge frame {f}"));
             assert_eq!(gpu_stats, cpu_stats, "edge frame {f}: tally");
         }
 
-        // Empty table: every address is a miss, both sides.
+        // Empty table: every address is a miss, both sides — and the side
+        // stream carries NO_SHADOW everywhere (the empty map that makes
+        // 2B's consult a full fallback until the flip).
         let mut rw2 = Rewriter::new().expect("rewrite device");
         rw2.set_table(&[], &masks).expect("empty table");
         let frame = vec![vec![7 | (2 << 16), 5, 0x1234_5678]];
-        let (expected, cpu_stats) = rewrite_cpu(&frame, &[], &masks);
-        let (got, gpu_stats) = rw2.run(&frame).expect("run");
+        let (expected, want_shadows, cpu_stats) = rewrite_cpu(&frame, &[], &masks);
+        let (got, got_shadows, gpu_stats) = rw2.run(&frame).expect("run");
         assert_identical(&got, &expected, "empty table");
+        assert_shadows_identical(&got_shadows, &want_shadows, "empty table");
+        assert!(got_shadows[0].iter().all(|&s| s == NO_SHADOW), "empty table: nothing resolves");
         assert_eq!(gpu_stats, cpu_stats);
         assert_eq!(cpu_stats.misses, 1, "one address, no table: one miss");
     }
@@ -960,7 +1063,7 @@ mod tests {
         let masks = real_masks();
         let frame = gen_frame(&mut rng, &table, REQUESTS);
         let t_frame = Instant::now();
-        let (expected, cpu_stats) = rewrite_cpu(&frame, &table, &masks);
+        let (expected, want_shadows, cpu_stats) = rewrite_cpu(&frame, &table, &masks);
         let cpu_ref_t = t_frame.elapsed();
         let total_words: usize = frame.iter().map(|c| c.len()).sum();
 
@@ -1028,16 +1131,17 @@ mod tests {
         // (no ring, no gate — pure calculation + round trip). This is the
         // kernel's own number, comparable to the xlate-bench's 0.093 ms.
         let t1 = Instant::now();
-        let (got_once, once_stats) = rw.run(&frame).expect("gpu single-shot");
+        let (got_once, got_once_shadows, once_stats) = rw.run(&frame).expect("gpu single-shot");
         let gpu_once = t1.elapsed();
         assert_identical(&got_once, &expected, "gpu single-shot");
+        assert_shadows_identical(&got_once_shadows, &want_shadows, "gpu single-shot");
         assert_eq!(once_stats, cpu_stats, "single-shot tally");
 
         // Fixed overhead probe: the smallest possible dispatch measures
         // Map + Execute + fence + readback — what each quantum pays no
         // matter how little work it carries.
         let t2 = Instant::now();
-        let (tiny, _) = rw.run(&[vec![0u64]]).expect("tiny");
+        let (tiny, _tiny_shadows, _) = rw.run(&[vec![0u64]]).expect("tiny");
         let gpu_fixed = t2.elapsed();
         assert_eq!(tiny[0], vec![0u64]);
 

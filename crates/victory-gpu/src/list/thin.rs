@@ -113,6 +113,11 @@ pub(crate) struct Pending {
     result: Mutex<Option<Vec<u64>>>,
     /// Wakes the translating thread when the answer lands.
     done: Condvar,
+    /// 2B: what the feeder learned about this chunk — set WITH the
+    /// answer (before it, so a translator waking on `give` finds it
+    /// already there), read once by the walker. None: nothing to
+    /// consult, the full search runs as always.
+    map: OnceLock<Arc<crate::shadow::ChunkMap>>,
 }
 
 impl Pending {
@@ -121,18 +126,24 @@ impl Pending {
             words,
             result: Mutex::new(None),
             done: Condvar::new(),
+            map: OnceLock::new(),
         }
     }
 
-    /// The feed publishes its answer and wakes the translator.
-    pub(crate) fn give(&self, words: Vec<u64>) {
+    /// The feed publishes its answer and wakes the translator. The 2B
+    /// map rides along — set BEFORE the words: whoever wakes on the
+    /// answer must find the map already published.
+    pub(crate) fn give(&self, words: Vec<u64>, map: Option<Arc<crate::shadow::ChunkMap>>) {
+        if let Some(map) = map {
+            let _ = self.map.set(map);
+        }
         *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(words);
         self.done.notify_all();
     }
 
-    /// The fallback answer: the original words.
+    /// The fallback answer: the original words (and nothing to consult).
     pub(crate) fn give_original(&self) {
-        self.give(self.words.clone());
+        self.give(self.words.clone(), None);
     }
 
     /// The translating thread waits for the feed's answer. `left` (the
@@ -196,6 +207,16 @@ impl Fed {
         match self {
             Fed::Plain(words) => words,
             Fed::Waiting(p) => &p.words,
+        }
+    }
+
+    /// 2B: what the feeder learned about this chunk (None: nothing —
+    /// the walker publishes nothing and the full search runs, exactly
+    /// as before).
+    pub(crate) fn chunk_map(&self) -> Option<Arc<crate::shadow::ChunkMap>> {
+        match self {
+            Fed::Plain(_) => None,
+            Fed::Waiting(p) => p.map.get().cloned(),
         }
     }
 
@@ -623,9 +644,15 @@ impl Recording {
             // GPU's words when the oracle passed them. The wait is OURS
             // (never the title's): bounded by the feed, and it falls back
             // to the original if the recording was let go of.
+            let map = fed.chunk_map();
             let chunk = fed.take(|| self.abandoned.load(Acquire));
             phase(BOOK, take);
+            // 2B: the feeder's answers ride this walk — published for
+            // this thread, cleared when the walk ends (the guard),
+            // consulted by `lookup` instead of the full search.
+            let published = crate::shadow::publish(map);
             let closed = self.translate_on(back, &chunk);
+            drop(published);
             let done = std::time::Instant::now();
             self.translated(chunk, closed, true);
             phase(BOOK, done);

@@ -7785,14 +7785,34 @@ pub(crate) fn range_table() -> RangeTable {
     // (lo, hi, gpu, shadow): the shadow rides along so the registry is
     // built from the windows that SURVIVE the overlap filter below.
     let mut found: Vec<(u64, u64, u64, Arc<Shadow>)> = Vec::with_capacity(map.len());
+    // 2B: entries a kept window must NOT touch — buffers with NO copy
+    // yet (`find` would make one and answer with the innermost of
+    // those, never with this window's shadow), and copies whose window
+    // came clipped off their own extent. A consult promises to be
+    // `find`'s answer; this is what makes that promise keepable.
+    let mut others: Vec<(u64, u64)> = Vec::new();
     for ((start, _), entry) in map.iter() {
-        let Some(shadow) = &entry.shadow else { continue };
-        // Both agree on: inside the entry AND inside the shadow's own
-        // window (`gpu(addr)` subtracts `start` — undefined before it).
-        let lo = (*start).max(shadow.start);
-        let hi = entry.end.min(shadow.start + shadow.len);
-        if lo < hi {
-            found.push((lo, hi, shadow.gpu(lo), shadow.clone()));
+        let (lo_e, hi_e) = (*start, entry.end);
+        if lo_e >= hi_e {
+            continue; // an empty registration overlaps nothing
+        }
+        match &entry.shadow {
+            Some(shadow) => {
+                // Both agree on: inside the entry AND inside the shadow's
+                // own window (`gpu(addr)` subtracts `start` — undefined
+                // before it).
+                let lo = lo_e.max(shadow.start);
+                let hi = hi_e.min(shadow.start + shadow.len);
+                if lo < hi {
+                    found.push((lo, hi, shadow.gpu(lo), shadow.clone()));
+                    if lo != lo_e || hi != hi_e {
+                        others.push((lo_e, hi_e)); // clipped: guard the rest
+                    }
+                } else {
+                    others.push((lo_e, hi_e));
+                }
+            }
+            None => others.push((lo_e, hi_e)),
         }
     }
     drop(map);
@@ -7814,10 +7834,26 @@ pub(crate) fn range_table() -> RangeTable {
         lo_after[i] = lo;
         lo = lo.min(found[i].0);
     }
+    // The `others` list, sorted by start with the running max of ends:
+    // "does any entry starting before this window ends reach past its
+    // start" — one binary search and one comparison per window.
+    others.sort_unstable_by_key(|&(lo, _)| lo);
+    let mut reach: Vec<u64> = Vec::with_capacity(others.len());
+    let mut top = 0u64;
+    for &(_, hi_e) in &others {
+        top = top.max(hi_e);
+        reach.push(top);
+    }
     let kept: Vec<(u64, u64, u64, Arc<Shadow>)> = found
         .into_iter()
         .enumerate()
-        .filter(|(i, e)| e.0 >= hi_before[*i] && e.1 <= lo_after[*i])
+        .filter(|(i, e)| {
+            if !(e.0 >= hi_before[*i] && e.1 <= lo_after[*i]) {
+                return false;
+            }
+            let at = others.partition_point(|&(lo, _)| lo < e.1);
+            at == 0 || reach[at - 1] <= e.0
+        })
         .map(|(_, e)| e)
         .collect();
     // The registry, in window order: the kernel's index is this position.
@@ -7838,6 +7874,231 @@ pub(crate) fn range_table() -> RangeTable {
     RangeTable {
         entries,
         shadows,
+    }
+}
+
+/// 2B's consumer contract: what the FEEDER knows about one chunk — for
+/// every address the kernel resolved inside it, the window's copy that
+/// answers [`find`]'s question — built WITHOUT searching [`BUFFERS`]
+/// (that search was 126-600 ms a frame: the emit probe's finding).
+///
+/// The feed worker builds it from the kernel's side stream (`xlate::
+/// rewrite`'s per-word shadow indices) against the SAME registry the
+/// table was built from; [`crate::list::thin::Pending`] carries it; the
+/// walker publishes it thread-locally for the duration of the walk; and
+/// [`lookup`] consults it before the full search. Empty table = no
+/// indices = no map = the full search, exactly as before.
+pub(crate) struct ChunkMap {
+    /// [`BUFFERS_CHANGED`] as of the table the indices came from — read
+    /// BEFORE the table was built, so a change during the build refuses
+    /// the map instead of ever serving it.
+    pub(crate) generation: u64,
+    /// `(title address, the window's end, the copy)` — sorted by
+    /// address, unique. The window's end (not the copy's, which is
+    /// rounded up) bounds a consulted range: the map never promises
+    /// past what the window proved.
+    pub(crate) entries: Vec<(u64, u64, Arc<Shadow>)>,
+}
+
+impl ChunkMap {
+    /// From one chunk's side stream: the positions where the kernel
+    /// resolved an index, keyed by the ORIGINAL word (the title's
+    /// address — the stream stays title-shaped). None when nothing
+    /// resolved (the empty table: full fallback) or when an index names
+    /// no window of THIS registry (table/registry mismatch: no map
+    /// beats a wrong answer).
+    pub(crate) fn build(
+        generation: u64,
+        words: &[u64],
+        side: &[u32],
+        table: &RangeTable,
+    ) -> Option<ChunkMap> {
+        debug_assert_eq!(words.len(), side.len(), "the side stream mirrors the words");
+        let mut entries: Vec<(u64, u64, Arc<Shadow>)> = Vec::new();
+        for (&word, &idx) in words.iter().zip(side) {
+            if idx == crate::xlate::rewrite::NO_SHADOW {
+                continue;
+            }
+            let window = table.entries.get(idx as usize)?;
+            let shadow = table.shadows.get(idx as usize)?;
+            entries.push((word, window.1, shadow.clone()));
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        entries.sort_unstable_by_key(|e| e.0);
+        entries.dedup_by_key(|e| e.0);
+        Some(ChunkMap { generation, entries })
+    }
+}
+
+/// Whether the consult runs (`VICTORY_SHADOW_MAP=0`: off — every ask
+/// takes the full search, exactly as before). Read once.
+fn shadow_map_on() -> bool {
+    crate::toggled!("VICTORY_SHADOW_MAP")
+}
+
+thread_local! {
+    /// 2B: the chunk this thread is walking — the feeder's answers for
+    /// it, published for the duration of the walk ([`publish`]) and
+    /// consulted by [`mapped`] before the full search. None between
+    /// walks: the full search, exactly as before.
+    static CHUNK_MAP: std::cell::RefCell<Option<Arc<ChunkMap>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What a walk leaves behind: dropping it clears the thread's map, so a
+/// panicking walk cannot strand a stale one.
+pub(crate) struct Published;
+
+impl Drop for Published {
+    fn drop(&mut self) {
+        CHUNK_MAP.with(|m| *m.borrow_mut() = None);
+    }
+}
+
+/// Publishes the feeder's map for THIS thread's walk. Nothing to
+/// consult (or the switch off) publishes nothing — the full search,
+/// exactly as before.
+pub(crate) fn publish(map: Option<Arc<ChunkMap>>) -> Published {
+    CHUNK_MAP.with(|m| {
+        *m.borrow_mut() = if shadow_map_on() { map } else { None };
+    });
+    Published
+}
+
+/// 2B: the published map, consulted before the full search — that
+/// search was 126-600 ms a frame (the emit probe's number). Refused,
+/// falling through to the search exactly as before, when: nothing is
+/// published, the generation moved since the feeder built the map
+/// (checked on the way in AND after the answer is in hand, with a
+/// fence between — a copy taken out from under the map is never
+/// served), or the asked range runs past the window the address
+/// resolved in (a longer ask is the full search's to answer).
+fn mapped(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    CHUNK_MAP.with(|m| {
+        let m = m.borrow();
+        let map = m.as_ref()?;
+        if changes() != map.generation {
+            return None;
+        }
+        let end = address.checked_add(len.max(1))?;
+        let at = map.entries.binary_search_by_key(&address, |e| e.0).ok()?;
+        let (_, window_end, shadow) = &map.entries[at];
+        if end > *window_end {
+            return None;
+        }
+        let out = shadow.clone();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        (changes() == map.generation).then_some(out)
+    })
+}
+
+#[cfg(test)]
+mod chunk_map_consult_tests {
+    use super::*;
+
+    /// Pages for a registered buffer the tests can make a real copy of
+    /// (the proven card_steps pattern).
+    fn a_copy(len: usize) -> (usize, Arc<Shadow>) {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: private committed test pages kept alive for the registered Shadow.
+        let start = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(start, 0);
+        register(0xC0FFEE, start as u64, len as u64);
+        let shadow = find(start as u64, 64).expect("a copy to consult");
+        (start, shadow)
+    }
+
+    /// The consult itself: served while the map is published, the
+    /// generation stands, and the range sits inside the window — and
+    /// refused (the full search's answer) otherwise: past the window,
+    /// an address the map does not name, or after the guard cleared it.
+    #[test]
+    fn the_consult_serves_only_what_the_map_proved() {
+        const LEN: usize = 64 << 10;
+        let (start, shadow) = a_copy(LEN);
+        let (lo, hi) = (start as u64, start as u64 + LEN as u64);
+        let map = Arc::new(ChunkMap {
+            generation: changes(),
+            entries: vec![(lo, hi, shadow.clone())],
+        });
+        {
+            let _published = publish(Some(map));
+            let served = mapped(lo, 16).expect("inside the window: served");
+            assert!(Arc::ptr_eq(&served, &shadow), "the copy itself rides the answer");
+            assert!(mapped(hi - 8, 16).is_none(), "past the window: refused");
+            assert!(
+                mapped(lo + 0x1_0000_0000, 1).is_none(),
+                "an address the map does not name: refused"
+            );
+            // End to end: find() through lookup_at agrees with the consult.
+            let via_find = find(lo, 16).expect("find still answers");
+            assert!(Arc::ptr_eq(&via_find, &shadow), "find agrees with the consult");
+        }
+        assert!(mapped(lo, 16).is_none(), "the guard cleared the map");
+        unregister(0xC0FFEE, lo);
+    }
+
+    /// A map is served only while the generation it was built at still
+    /// stands: one movement of the buffer map refuses it outright — and
+    /// it never revalidates itself.
+    #[test]
+    fn a_changed_generation_is_never_served() {
+        const LEN: usize = 64 << 10;
+        let (start, shadow) = a_copy(LEN);
+        let (lo, hi) = (start as u64, start as u64 + LEN as u64);
+        let map = Arc::new(ChunkMap {
+            generation: changes(),
+            entries: vec![(lo, hi, shadow.clone())],
+        });
+        let _published = publish(Some(map));
+        assert!(mapped(lo, 16).is_some(), "current generation: served");
+        // Any movement at all (register takes the write lock, which
+        // bumps BUFFERS_CHANGED): the map is refused from then on.
+        let away = 0xE000_0000_0000_0000u64;
+        register(0xDEAD_D00D, away, 0x1000);
+        assert!(mapped(lo, 16).is_none(), "generation moved: refused");
+        unregister(0xDEAD_D00D, away);
+        assert!(mapped(lo, 16).is_none(), "and it never revalidates");
+        unregister(0xC0FFEE, lo);
+    }
+
+    /// 2B's promise: a kept window is `find`'s answer for everything
+    /// inside it — so it may not touch a buffer with NO copy (find
+    /// would make one and answer with the innermost of those). The
+    /// outer window drops with the buffer it could not promise.
+    #[test]
+    fn a_window_over_an_uncopied_buffer_is_not_offered() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 64 << 10;
+        // SAFETY: private committed test pages kept alive for the registered Shadow.
+        let start = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(start, 0);
+        // The outer buffer: registered AND asked -> copy -> window.
+        register(1, start as u64, LEN as u64);
+        let _shadow = find(start as u64, 64).expect("a copy");
+        // An UNCOPIED buffer inside it: never asked, no copy — find
+        // would answer an ask inside it with IT, once asked.
+        let inner = start as u64 + LEN as u64 / 2;
+        register(2, inner, LEN as u64 / 2);
+        let table = range_table();
+        let (b_lo, b_hi) = (inner, start as u64 + LEN as u64);
+        for &(lo, hi, _, _) in &table.entries {
+            assert!(
+                hi <= b_lo || lo >= b_hi,
+                "kept window {lo:#x}..{hi:#x} overlaps the uncopied buffer"
+            );
+        }
+        assert!(
+            !table
+                .entries
+                .iter()
+                .any(|&(lo, hi, _, _)| lo == start as u64 && hi == start as u64 + LEN as u64),
+            "the outer window dropped with the buffer it could not promise"
+        );
+        unregister(2, inner);
+        unregister(1, start as u64);
     }
 }
 
@@ -8059,6 +8320,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 fn lookup_at(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        return Some(shadow);
+    }
+    // 2B: the chunk's own answers, before the search this skips (the
+    // RwLock + BTreeMap walk — 126-600 ms a frame by the probe).
+    if let Some(shadow) = mapped(address, len) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;

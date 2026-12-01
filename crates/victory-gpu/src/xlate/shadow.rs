@@ -55,6 +55,8 @@ pub(crate) struct Tally {
     words: AtomicU64,
     /// The GPU's words walked the translator (the wire doing its job).
     fed: AtomicU64,
+    /// Chunks whose side stream became a consultable map (2B).
+    maps: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     mismatches: AtomicU64,
@@ -71,6 +73,7 @@ impl Tally {
             chunks: AtomicU64::new(0),
             words: AtomicU64::new(0),
             fed: AtomicU64::new(0),
+            maps: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             mismatches: AtomicU64::new(0),
@@ -143,9 +146,12 @@ fn sender() -> &'static Option<SyncSender<Arc<Pending>>> {
 fn worker(rx: Receiver<Arc<Pending>>) {
     crate::cores::keep_off_the_frames_cores("xlate-feed");
     let masks = real_masks();
-    // A2 readiness: the accessor runs against the REAL title map right now
-    // (its window count is what the payload will use when the flip lands);
-    // the table fed to the kernel stays EMPTY until then — identity payload.
+    // 2B: the table's generation — read BEFORE the registry snapshot, so
+    // a change during the build refuses the maps (never serves them).
+    // The table fed to the kernel stays EMPTY until the flip (identity
+    // payload): with it empty no index resolves, no map is built, and
+    // every consult falls back to the full search — inert by construction.
+    let table_gen = crate::shadow::changes();
     let windows = crate::shadow::range_table();
     tracing::info!(
         "xlate: range table {} windows ({} KB) - payload stays identity until A2 flips",
@@ -185,7 +191,7 @@ fn worker(rx: Receiver<Arc<Pending>>) {
             }
         }
         match &mut rw {
-            Some(r) => check(r, &masks, &batch),
+            Some(r) => check(r, &masks, &windows, table_gen, &batch),
             None => {
                 for p in &batch {
                     p.give_original();
@@ -201,19 +207,31 @@ fn worker(rx: Receiver<Arc<Pending>>) {
 /// each pending gets the GPU's words when the two answers are byte-equal
 /// (`fed`), the original when they are not (the fallback). Counters move
 /// BEFORE the give, so a translator waking on `give` sees a true count.
-fn check(rw: &mut Rewriter, masks: &[u64], batch: &[Arc<Pending>]) {
+///
+/// 2B adds two things here: the SIDESTREAM ORACLE (the shadow indices
+/// must equal the CPU reference's word for word — GPU output is GPU
+/// output, and a wrong index would be a wrong shadow) and THE MAP (the
+/// side stream plus the same-generation registry, built without one
+/// search of `BUFFERS`, carried by the pending to the walker).
+fn check(
+    rw: &mut Rewriter,
+    masks: &[u64],
+    table: &crate::shadow::RangeTable,
+    table_gen: u64,
+    batch: &[Arc<Pending>],
+) {
     let words: Vec<Vec<u64>> = batch.iter().map(|p| p.words.clone()).collect();
     let t0 = Instant::now();
     let gpu = rw.run(&words);
     let gpu_us = t0.elapsed().as_micros() as u64;
     let t1 = Instant::now();
-    let (want, want_stats) = rewrite_cpu(&words, &[], masks);
+    let (want, want_shadows, want_stats) = rewrite_cpu(&words, &[], masks);
     let ref_us = t1.elapsed().as_micros() as u64;
     TALLY.gpu_us.fetch_add(gpu_us, Ordering::Relaxed);
     TALLY.ref_us.fetch_add(ref_us, Ordering::Relaxed);
 
     match gpu {
-        Ok((got, got_stats)) => {
+        Ok((got, got_shadows, got_stats)) => {
             TALLY.chunks.fetch_add(got.len() as u64, Ordering::Relaxed);
             TALLY.hits.fetch_add(got_stats.hits, Ordering::Relaxed);
             TALLY.misses.fetch_add(got_stats.misses, Ordering::Relaxed);
@@ -244,10 +262,44 @@ fn check(rw: &mut Rewriter, masks: &[u64], batch: &[Arc<Pending>]) {
             for (i, p) in batch.iter().enumerate() {
                 let (g, w) = (&got[i], &want[i]);
                 TALLY.words.fetch_add(g.len() as u64, Ordering::Relaxed);
+                // The sidestream oracle: the shadow indices are GPU
+                // output too. A divergence means nothing from this chunk
+                // ships — words included (the map would be built from
+                // indices the CPU reference does not agree with).
+                if got_shadows[i] != want_shadows[i] {
+                    let at = got_shadows[i]
+                        .iter()
+                        .zip(&want_shadows[i])
+                        .position(|(a, b)| a != b)
+                        .unwrap_or_else(|| got_shadows[i].len().min(want_shadows[i].len()));
+                    TALLY.mismatches.fetch_add(1, Ordering::Relaxed);
+                    report(&format!(
+                        "chunk {i} side word {at}: gpu {} vs cpu {} (lens {}/{})",
+                        got_shadows[i].get(at).copied().unwrap_or(u32::MAX),
+                        want_shadows[i].get(at).copied().unwrap_or(u32::MAX),
+                        got_shadows[i].len(),
+                        want_shadows[i].len(),
+                    ));
+                    p.give_original();
+                    continue;
+                }
                 match differs(g, w) {
                     None => {
                         TALLY.fed.fetch_add(1, Ordering::Relaxed);
-                        p.give(g.clone());
+                        // THE MAP: the side stream + the same-generation
+                        // registry. Empty table -> no indices -> None ->
+                        // nothing to consult (full fallback, as always).
+                        let map = crate::shadow::ChunkMap::build(
+                            table_gen,
+                            &p.words,
+                            &got_shadows[i],
+                            table,
+                        )
+                        .map(Arc::new);
+                        if map.is_some() {
+                            TALLY.maps.fetch_add(1, Ordering::Relaxed);
+                        }
+                        p.give(g.clone(), map);
                     }
                     Some(at) => {
                         TALLY.mismatches.fetch_add(1, Ordering::Relaxed);
@@ -313,8 +365,9 @@ pub(crate) fn line(frames: f64) {
     let mismatches = per(&TALLY.mismatches);
     let errors = per(&TALLY.errors);
     let fed = per(&TALLY.fed);
+    let maps = per(&TALLY.maps);
     tracing::info!(
-        "xlate (VICTORY_XLATE): {:.0} chunks, {:.0} words a frame; gpu {:.1} ms, ref {:.1} ms; hits {:.0}, misses {:.0}; FED {:.0}, fell back {:.0}, errors {:.0}, dropped {:.0}",
+        "xlate (VICTORY_XLATE): {:.0} chunks, {:.0} words a frame; gpu {:.1} ms, ref {:.1} ms; hits {:.0}, misses {:.0}; FED {:.0}, maps {:.0}, fell back {:.0}, errors {:.0}, dropped {:.0}",
         chunks,
         per(&TALLY.words),
         per(&TALLY.gpu_us) / 1000.0,
@@ -322,6 +375,7 @@ pub(crate) fn line(frames: f64) {
         per(&TALLY.hits),
         per(&TALLY.misses),
         fed,
+        maps,
         mismatches,
         errors,
         per(&TALLY.dropped),
@@ -364,7 +418,13 @@ mod tests {
             .iter()
             .map(|w| Arc::new(Pending::new(w.clone())))
             .collect();
-        check(&mut rw, &masks, &batch);
+        check(
+            &mut rw,
+            &masks,
+            &crate::shadow::RangeTable::default(),
+            crate::shadow::changes(),
+            &batch,
+        );
         for (p, orig) in batch.iter().zip(&originals) {
             assert_eq!(
                 &p.result_or_original(),
@@ -465,7 +525,7 @@ mod tests {
         let q = p.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(30));
-            q.give(vec![4u64, 5, 6]);
+            q.give(vec![4u64, 5, 6], None);
         });
         assert_eq!(p.take(|| false), vec![4u64, 5, 6], "the feed's answer wins");
 
@@ -481,11 +541,18 @@ mod tests {
     /// back sorted and non-overlapping (exactly what the kernel's binary
     /// search needs), and is stable while the map does not move (the
     /// generation cache). Empty map in tests: the structure still runs.
+    /// Other tests share the real map and may register buffers while this
+    /// runs — so the stability claim is asserted exactly when the
+    /// generation stood still, which is what the cache promises.
     #[test]
     fn the_range_table_is_sorted_non_overlapping_and_cached() {
+        let g0 = crate::shadow::changes();
         let a = crate::shadow::range_table();
         let b = crate::shadow::range_table();
-        assert_eq!(a.entries, b.entries, "same generation: the same windows back");
+        let g1 = crate::shadow::changes();
+        if g1 == g0 {
+            assert_eq!(a.entries, b.entries, "same generation: the same windows back");
+        }
         assert_eq!(a.shadows.len(), b.shadows.len(), "the registry rides along");
         for w in a.entries.windows(2) {
             assert!(w[0].0 < w[0].1, "windows are real: {w:?}");
@@ -498,5 +565,56 @@ mod tests {
         for &(_, _, _, at) in a.entries.iter() {
             assert!((at as usize) < a.shadows.len(), "index in registry: {at}");
         }
+    }
+
+    /// 2B's map: the side stream plus the same-generation registry
+    /// become consultable answers WITHOUT searching `BUFFERS` — sorted
+    /// by the title's address, deduped, carrying the window's end (what
+    /// bounds a consult) and the copy itself. Empty side = no map (the
+    /// empty table's full fallback); an index outside the registry = no
+    /// map (a table/registry mismatch never becomes a wrong answer).
+    #[test]
+    fn the_chunk_map_builds_from_the_side_stream() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 64 << 10;
+        // SAFETY: private committed test pages kept alive for the registered Shadow.
+        let start = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(start, 0);
+        crate::shadow::register(0xBEEF, start as u64, LEN as u64);
+        let shadow = crate::shadow::find(start as u64, 64).expect("registered shadow");
+
+        let lo = start as u64;
+        let hi = lo + LEN as u64;
+        let table = crate::shadow::RangeTable {
+            entries: vec![(lo, hi, 0x9000_0000, 0u32)],
+            shadows: vec![shadow.clone()],
+        };
+        // The chunk: a hit out of order, a non-address arg, a miss, and
+        // a repeat of the first address (it must dedup).
+        let words = vec![lo + 8, 7u64, 0xDEAD_BEEF, lo, lo];
+        let side = vec![0u32, u32::MAX, u32::MAX, 0, 0];
+        let map = crate::shadow::ChunkMap::build(42, &words, &side, &table)
+            .expect("the hits become a map");
+        assert_eq!(map.generation, 42, "the generation rides along");
+        let addrs: Vec<u64> = map.entries.iter().map(|e| e.0).collect();
+        assert_eq!(addrs, vec![lo, lo + 8], "sorted by the title's address, deduped");
+        assert!(map.entries.iter().all(|e| e.1 == hi), "the window's end bounds a consult");
+        assert!(
+            map.entries.iter().all(|e| Arc::ptr_eq(&e.2, &shadow)),
+            "the copy itself rides along"
+        );
+
+        // Nothing resolved (the empty table): no map, full fallback.
+        let none = vec![u32::MAX; words.len()];
+        assert!(
+            crate::shadow::ChunkMap::build(42, &words, &none, &table).is_none(),
+            "empty side stream: no map"
+        );
+        // An index outside the registry: never a map.
+        let bad = vec![7u32, u32::MAX, u32::MAX, 0, 0];
+        assert!(
+            crate::shadow::ChunkMap::build(42, &words, &bad, &table).is_none(),
+            "an index the registry does not know: no map"
+        );
     }
 }
