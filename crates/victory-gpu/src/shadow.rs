@@ -5313,6 +5313,12 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let began = crate::list::thin::probe_start();
+        self.refresh_inner(list, address, len);
+        crate::list::thin::probe_end(crate::list::thin::P_REFRESH, began);
+    }
+
+    fn refresh_inner(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // BUGFIX: `self.start + self.len - address` underflowed (panicking in
         // debug, wrapping to a huge length in release) for an ask past the
         // copy's end; `left` saturates and asks for nothing there. (confidence:
@@ -8005,6 +8011,13 @@ pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let began = crate::list::thin::probe_start();
+    let found = lookup_at(address, len, any);
+    crate::list::thin::probe_end(crate::list::thin::P_FIND, began);
+    found
+}
+
+fn lookup_at(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);

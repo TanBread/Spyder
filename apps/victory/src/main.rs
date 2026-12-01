@@ -626,7 +626,9 @@ fn main() -> Result<()> {
     // With arguments, nothing changes: what is typed is what runs.
     let bare = std::env::args_os().len() == 1;
     let cli = if bare && cfg!(windows) {
-        println!("quick launch: play + this fork's tuned rig (VICTORY_XLATE=1, Step A shadow exam)");
+        println!(
+            "quick launch: play + this fork's tuned rig (VICTORY_XLATE=1 wire, VICTORY_EMIT_PROBE=1 emit probe)"
+        );
         Cli::parse_from([
             "victory",
             "play",
@@ -652,6 +654,8 @@ fn main() -> Result<()> {
             "VICTORY_LAZY_COMPARE_MB=8",
             "--set",
             "VICTORY_XLATE=1",
+            "--set",
+            "VICTORY_EMIT_PROBE=1",
         ])
     } else {
         Cli::parse()

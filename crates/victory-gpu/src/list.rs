@@ -2902,13 +2902,16 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
+    let began = crate::list::thin::probe_start();
     let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
         crate::resource::buffer_bytes(arguments)
             .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
     });
     let counter = crate::resource::buffer_bytes(count)
         .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
+    crate::list::thin::probe_end(crate::list::thin::P_EI_RESOLVE, began);
     let mut ran = false;
+    let began = crate::list::thin::probe_start();
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -2927,6 +2930,7 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
+    crate::list::thin::probe_end(crate::list::thin::P_EI_BODY, began);
     if ran {
         return;
     }

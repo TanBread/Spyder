@@ -452,6 +452,41 @@ pub(super) const RESOLVE: usize = 3;
 pub(super) const EMIT: usize = 4;
 pub(super) const BOOK: usize = 5;
 
+/// EMIT PROBE (2B's design input, armed by `VICTORY_EMIT_PROBE=1`): where
+/// emit time actually goes — the address path (`shadow::lookup` + `refresh`)
+/// against `execute_indirect`'s resolve + argument clamp. One session with
+/// this on decides which consumer contract the wire needs — and which
+/// offload actually pays. Disarmed: `probe_start` returns `None` and the
+/// timing never runs.
+static PROBE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Nanoseconds inside `shadow::lookup` — the address resolution, all callers.
+pub(crate) const P_FIND: usize = 0;
+/// Nanoseconds inside `Shadow::refresh` (the up-to-date enqueue).
+pub(crate) const P_REFRESH: usize = 1;
+/// Nanoseconds resolving `execute_indirect`'s argument/count buffers.
+pub(crate) const P_EI_RESOLVE: usize = 2;
+/// Nanoseconds in `execute_indirect`'s body — the argument clamp.
+pub(crate) const P_EI_BODY: usize = 3;
+
+/// Whether the probe records (read once).
+pub(crate) fn probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EMIT_PROBE").is_some_and(|v| v == "1"))
+}
+
+/// Start a probe measurement: `None` when disarmed (the caller skips the
+/// timing entirely, not just the record).
+pub(crate) fn probe_start() -> Option<std::time::Instant> {
+    probe_on().then(std::time::Instant::now)
+}
+
+/// Record a started measurement at `at` (nothing when disarmed).
+pub(crate) fn probe_end(at: usize, began: Option<std::time::Instant>) {
+    if let Some(began) = began {
+        PROBE[at].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
 /// The time `began` was made until now, into phase `at`.
 #[inline]
 pub(super) fn phase(at: usize, began: std::time::Instant) {
@@ -865,6 +900,17 @@ pub(crate) fn line(frames: f64) {
     // they are what `plain` and `other` cost. The sum checks against the
     // measured total on the line above; the clocks' own overhead is the
     // difference.
+    if probe_on() {
+        let ns: Vec<u64> = PROBE.iter().map(|p| p.swap(0, Relaxed)).collect();
+        let ms = |i: usize| ns[i] as f64 / 1_000_000.0 / frames.max(1.0);
+        tracing::info!(
+            "emit probe (VICTORY_EMIT_PROBE): find {:.1} ms, refresh {:.1} ms, ei-resolve {:.1} ms, ei-body {:.1} ms a frame",
+            ms(P_FIND),
+            ms(P_REFRESH),
+            ms(P_EI_RESOLVE),
+            ms(P_EI_BODY)
+        );
+    }
     let raw: Vec<u64> = PHASES.iter().map(|p| p.swap(0, Relaxed)).collect();
     let ns: Vec<f64> = raw.iter().map(|&x| x as f64 / frames).collect();
     let ms = |i: usize| ns[i] / 1_000_000.0;
