@@ -7733,6 +7733,69 @@ pub(crate) fn changes() -> u64 {
     BUFFERS_CHANGED.load(Ordering::SeqCst)
 }
 
+/// A2 — the GPU's range table: `(title start, title end, gpu start)` for
+/// every title buffer that has a copy, sorted by start — what the rewrite
+/// kernel binary-searches instead of [`find`].
+///
+/// Conservative on purpose (correctness over coverage): a window is kept
+/// only if it sits inside its own shadow's `[start, start + len)` (where
+/// `gpu`'s arithmetic is defined) AND touches no other window — against an
+/// overlap [`find`]'s answer is not ours to promise. A window left out is
+/// a miss: the address stays as the title wrote it and the CPU path runs
+/// exactly as it does today. The kernel and the CPU reference read the
+/// same table, so byte-identity never depends on which windows are kept.
+///
+/// Cached against [`BUFFERS_CHANGED`]: rebuilt only when the map moves.
+pub(crate) fn range_table() -> Vec<(u64, u64, u64)> {
+    static CACHE: std::sync::Mutex<(u64, Vec<(u64, u64, u64)>)> =
+        std::sync::Mutex::new((0, Vec::new()));
+    let generation = changes();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.0 == generation {
+        return cache.1.clone();
+    }
+    let map = buffers_read();
+    let mut entries: Vec<(u64, u64, u64)> = Vec::with_capacity(map.len());
+    for ((start, _), entry) in map.iter() {
+        let Some(shadow) = &entry.shadow else { continue };
+        // Both agree on: inside the entry AND inside the shadow's own
+        // window (`gpu(addr)` subtracts `start` — undefined before it).
+        let lo = (*start).max(shadow.start);
+        let hi = entry.end.min(shadow.start + shadow.len);
+        if lo < hi {
+            entries.push((lo, hi, shadow.gpu(lo)));
+        }
+    }
+    drop(map);
+    // Sorted by start (the map's own key order) — but equal starts and
+    // overlaps are possible (two resources at one address). Against `find`
+    // those are unanswerable promises: drop every window that touches
+    // another, in either direction, and keep only the provable ones.
+    entries.sort_unstable_by_key(|&(lo, _, _)| lo);
+    let n = entries.len();
+    let mut hi_before = vec![0u64; n];
+    let mut hi = 0u64;
+    for (i, e) in entries.iter().enumerate() {
+        hi_before[i] = hi;
+        hi = hi.max(e.1);
+    }
+    let mut lo_after = vec![u64::MAX; n];
+    let mut lo = u64::MAX;
+    for i in (0..n).rev() {
+        lo_after[i] = lo;
+        lo = lo.min(entries[i].0);
+    }
+    let kept: Vec<(u64, u64, u64)> = entries
+        .iter()
+        .enumerate()
+        .filter(|&(i, e)| e.0 >= hi_before[i] && e.1 <= lo_after[i])
+        .map(|(_, &e)| e)
+        .collect();
+    cache.0 = generation;
+    cache.1 = kept;
+    cache.1.clone()
+}
+
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
 

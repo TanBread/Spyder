@@ -143,6 +143,15 @@ fn sender() -> &'static Option<SyncSender<Arc<Pending>>> {
 fn worker(rx: Receiver<Arc<Pending>>) {
     crate::cores::keep_off_the_frames_cores("xlate-feed");
     let masks = real_masks();
+    // A2 readiness: the accessor runs against the REAL title map right now
+    // (its window count is what the payload will use when the flip lands);
+    // the table fed to the kernel stays EMPTY until then — identity payload.
+    let windows = crate::shadow::range_table();
+    tracing::info!(
+        "xlate: range table {} windows ({} KB) - payload stays identity until A2 flips",
+        windows.len(),
+        windows.len() * 24 / 1024
+    );
     let mut rw: Option<Rewriter> = match Rewriter::new() {
         Ok(mut r) => match r.set_table(&[], &masks) {
             Ok(()) => Some(r),
@@ -466,5 +475,23 @@ mod tests {
             vec![7u64],
             "abandoned: no wait, the original back at once"
         );
+    }
+
+    /// A2's source: the range table builds from the real title map, comes
+    /// back sorted and non-overlapping (exactly what the kernel's binary
+    /// search needs), and is stable while the map does not move (the
+    /// generation cache). Empty map in tests: the structure still runs.
+    #[test]
+    fn the_range_table_is_sorted_non_overlapping_and_cached() {
+        let a = crate::shadow::range_table();
+        let b = crate::shadow::range_table();
+        assert_eq!(a, b, "same generation: the same table back");
+        for w in a.windows(2) {
+            assert!(w[0].0 < w[0].1, "windows are real: {w:?}");
+            assert!(
+                w[0].1 <= w[1].0,
+                "kept windows never touch or overlap: {w:?}"
+            );
+        }
     }
 }

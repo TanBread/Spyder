@@ -107,20 +107,37 @@ void main(uint3 id : SV_DispatchThreadID) {
             if (k < 32u) is_addr = (mlo & (1u << k)) != 0u;
             else if (k < 64u) is_addr = (mhi & (1u << (k - 32u))) != 0u;
             if (is_addr) {
+                // The window table: (start, end, gpu_start) sorted by
+                // start. Upper-bound for the last window starting at or
+                // before va, then the range check: va < end. The answer
+                // is gpu_start + (va - start), as (hi, lo) words.
                 uint l = 0u;
                 uint r = table_len;
-                bool found = false;
                 while (l < r) {
                     uint mid = (l + r) >> 1;
-                    uint klo = table.Load(mid * 16u);
-                    uint khi = table.Load(mid * 16u + 4u);
-                    if (khi < hi || (khi == hi && klo < lo)) { l = mid + 1u; }
-                    else if (khi > hi || (khi == hi && klo > lo)) { r = mid; }
-                    else {
-                        lo = table.Load(mid * 16u + 8u);
-                        hi = table.Load(mid * 16u + 12u);
+                    uint slo = table.Load(mid * 24u);
+                    uint shi = table.Load(mid * 24u + 4u);
+                    if (shi > hi || (shi == hi && slo > lo)) { r = mid; }
+                    else { l = mid + 1u; }
+                }
+                bool found = false;
+                if (l > 0u) {
+                    uint c = (l - 1u) * 24u;
+                    uint elo = table.Load(c + 8u);
+                    uint ehi = table.Load(c + 12u);
+                    if (hi < ehi || (hi == ehi && lo < elo)) {
+                        // va is in [start, end): subtract start, add
+                        // gpu_start — with borrow and carry on the words.
+                        uint slo = table.Load(c);
+                        uint shi = table.Load(c + 4u);
+                        uint glo = table.Load(c + 16u);
+                        uint ghi = table.Load(c + 20u);
+                        uint dlo = lo - slo;
+                        uint dhi = hi - shi - ((lo < slo) ? 1u : 0u);
+                        uint alo = glo + dlo;
+                        lo = alo;
+                        hi = ghi + dhi + ((alo < glo) ? 1u : 0u);
                         found = true;
-                        break;
                     }
                 }
                 if (found) { hits += 1u; } else { misses += 1u; }
@@ -395,18 +412,20 @@ impl Rewriter {
     }
 
     /// The address table + op masks (the L2-resident lookup structures,
-    /// rule #7). Table must be sorted by key with unique keys — both the
-    /// kernel's binary search and [`rewrite_cpu`] rely on it.
+    /// rule #7). A window table: `(start, end, gpu start)` sorted by start
+    /// and non-overlapping — both the kernel's window search and
+    /// [`rewrite_cpu`] rely on it (the accessor in `shadow.rs` builds
+    /// exactly this shape, conservatively).
     pub(crate) fn set_table(
         &mut self,
-        table: &[(u64, u64)],
+        table: &[(u64, u64, u64)],
         masks: &[u64],
     ) -> Result<(), Error> {
         debug_assert!(
-            table.windows(2).all(|w| w[0].0 < w[1].0),
-            "address table must be sorted by key with unique keys"
+            table.windows(2).all(|w| w[0].1 <= w[1].0),
+            "window table must be sorted and non-overlapping"
         );
-        let table_bytes = (table.len() as u64 * 16).max(256);
+        let table_bytes = (table.len() as u64 * 24).max(256);
         if self.cap_table < table_bytes {
             self.table = Some(buffer(&self.device, table_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE)?);
             self.cap_table = table_bytes;
@@ -416,10 +435,11 @@ impl Rewriter {
             self.masks = Some(buffer(&self.device, mask_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE)?);
             self.cap_masks = mask_bytes;
         }
-        let mut tb = Vec::with_capacity(table.len() * 16);
-        for &(k, v) in table {
-            tb.extend_from_slice(&k.to_le_bytes());
-            tb.extend_from_slice(&v.to_le_bytes());
+        let mut tb = Vec::with_capacity(table.len() * 24);
+        for &(lo, hi, gpu) in table {
+            tb.extend_from_slice(&lo.to_le_bytes());
+            tb.extend_from_slice(&hi.to_le_bytes());
+            tb.extend_from_slice(&gpu.to_le_bytes());
         }
         let mut mb = Vec::with_capacity(masks.len() * 8);
         for &m in masks {
@@ -667,11 +687,12 @@ impl Rewriter {
 /// is what the tests below assert (and what a live `VICTORY_XLATE_ORACLE`
 /// mode will assert in-game once wired, step 18).
 ///
-/// Contracts: `table` sorted by key, unique keys (see module docs).
+/// Contracts: `table` sorted by start, windows non-overlapping (the
+/// accessor in `shadow.rs` builds exactly that; see module docs).
 #[allow(dead_code)] // used by tests now; the live oracle uses it at wiring
 pub(crate) fn rewrite_cpu(
     chunks: &[Vec<u64>],
-    table: &[(u64, u64)],
+    table: &[(u64, u64, u64)],
     masks: &[u64],
 ) -> (Vec<Vec<u64>>, Stats) {
     let mut out_chunks = Vec::with_capacity(chunks.len());
@@ -690,12 +711,20 @@ pub(crate) fn rewrite_cpu(
             while k < argc && i < chunk.len() {
                 let mut w = chunk[i];
                 if k < 64 && (mask >> k) & 1 == 1 {
-                    match table.binary_search_by_key(&w, |&(key, _)| key) {
-                        Ok(idx) => {
-                            w = table[idx].1;
+                    // The kernel's search, in Rust: the last window whose
+                    // start <= w, then the range check (w < end); the
+                    // answer is gpu_start + (w - start).
+                    let at = table.partition_point(|&(s, _, _)| s <= w);
+                    if at > 0 {
+                        let (s, e, g) = table[at - 1];
+                        if w < e {
+                            w = g + (w - s);
                             stats.hits += 1;
+                        } else {
+                            stats.misses += 1;
                         }
-                        Err(_) => stats.misses += 1,
+                    } else {
+                        stats.misses += 1;
                     }
                 }
                 out[i] = w;
@@ -738,12 +767,13 @@ mod tests {
         _real_masks()
     }
 
-    /// Sorted, unique (title VA -> our VA) table.
-    fn gen_table(rng: &mut Rng, n: usize) -> Vec<(u64, u64)> {
-        let mut keys: Vec<u64> = (0..n).map(|_| rng.next()).collect();
+    /// Sorted, non-overlapping window table — one exact-match window
+    /// (start, start + 1) per key: the kernel's format.
+    fn gen_table(rng: &mut Rng, n: usize) -> Vec<(u64, u64, u64)> {
+        let mut keys: Vec<u64> = (0..n).map(|_| rng.next() >> 1).collect();
         keys.sort_unstable();
         keys.dedup();
-        keys.into_iter().map(|k| (k, rng.next())).collect()
+        keys.into_iter().map(|k| (k, k + 1, rng.next())).collect()
     }
 
     /// (op, argc) pool: real address-carrying ops + plain no-address ops.
@@ -764,7 +794,7 @@ mod tests {
     /// A frame of complete records in ~1024-word chunks (the hand-over
     /// size), `target` requests total. Address args hit the table ~70% of
     /// the time (misses exercise the fallback counter).
-    fn gen_frame(rng: &mut Rng, table: &[(u64, u64)], target: usize) -> Vec<Vec<u64>> {
+    fn gen_frame(rng: &mut Rng, table: &[(u64, u64, u64)], target: usize) -> Vec<Vec<u64>> {
         let masks = real_masks();
         let mut chunks: Vec<Vec<u64>> = Vec::new();
         let mut cur: Vec<u64> = Vec::new();
@@ -812,7 +842,10 @@ mod tests {
     /// header-only record, mask bit at position ≥ 32.
     #[test]
     fn a_crafted_stream_rewrites_byte_identically() {
-        let table = vec![(0x1000_0000, 0x9000_0000), (0x2000_0000, 0xA000_0000)];
+        let table = vec![
+            (0x1000_0000, 0x1000_0001, 0x9000_0000),
+            (0x2000_0000, 0x2000_0001, 0xA000_0000),
+        ];
         let mut masks = real_masks();
         masks[30] = (1u64 << 40) | 1; // op 30: arg0 AND arg40 are addresses
         let chunk = vec![
@@ -874,7 +907,7 @@ mod tests {
     #[test]
     fn edge_records_rewrite_byte_identically() {
         let mut rw = Rewriter::new().expect("rewrite device");
-        let table1 = vec![(0xAAAA_0000_0000_0001, 0xBBBB_0000_0000_0001)];
+        let table1 = vec![(0xAAAA_0000_0000_0001, 0xAAAA_0000_0000_0002, 0xBBBB_0000_0000_0001)];
         let masks = {
             let mut m = real_masks();
             m[30] = u64::MAX; // every position an address (incl. ≥ 64 gate)
