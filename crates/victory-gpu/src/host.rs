@@ -773,6 +773,40 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    // The heap ceiling (`VICTORY_HEAP_LIMIT_MB`, default 4096 MB): the
+    // host-side layer's heap (procmem's census number — NOT the title's
+    // own memory at console addresses) crossing the line runs the cleaners
+    // NOW, without waiting for residency pressure or idle. Waiting for
+    // those is how the heap ran to 24 GB between them; cleaning at the
+    // line is what was asked for. The trims are the same spare/idle ones
+    // the pressured branch runs, so they are safe at any moment.
+    let ceiling = crate::procmem::heap_limit();
+    let heap = crate::procmem::host_heap();
+    if ceiling > 0 && heap > ceiling {
+        if idle_reclaim() {
+            crate::list::trim_idle(now);
+        }
+        trim_spare_uploads();
+        trim_spare_chunks();
+        crate::texback::trim_read_backs();
+        send::trim();
+        // Rate-limited to once per 10 s: the ceiling working says so in
+        // the log; a heap that will NOT come down under cleaning keeps
+        // saying so — that pattern is the next diagnosis, not noise.
+        static OVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let last = OVER.load(Ordering::Relaxed);
+        if now >= last + 10_000
+            && OVER
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                heap_mb = heap >> 20,
+                ceiling_mb = ceiling >> 20,
+                "heap ceiling: the layer's heap is over the line - cleaning now (VICTORY_HEAP_LIMIT_MB;0 = off)"
+            );
+        }
+    }
     if crate::residency::pressured() {
         if idle_reclaim() {
             crate::list::trim_idle(now);

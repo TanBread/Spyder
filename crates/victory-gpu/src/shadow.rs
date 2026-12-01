@@ -7739,29 +7739,52 @@ pub(crate) fn changes() -> u64 {
     BUFFERS_CHANGED.load(Ordering::SeqCst)
 }
 
-/// A2 — the GPU's range table: `(title start, title end, gpu start)` for
-/// every title buffer that has a copy, sorted by start — what the rewrite
-/// kernel binary-searches instead of [`find`].
+/// A2/B — the GPU's window table plus its SHADOW REGISTRY: `entries` is
+/// `(title start, title end, gpu start, shadow index)` sorted by start —
+/// what the rewrite kernel binary-searches — and `shadows[index]` is the
+/// `Arc<Shadow>` that index names, so the GPU can resolve the REFRESH side
+/// of an address too (not just its VA), and the feeder can build the
+/// consumer's map without a single `find`.
 ///
 /// Conservative on purpose (correctness over coverage): a window is kept
 /// only if it sits inside its own shadow's `[start, start + len)` (where
 /// `gpu`'s arithmetic is defined) AND touches no other window — against an
 /// overlap [`find`]'s answer is not ours to promise. A window left out is
 /// a miss: the address stays as the title wrote it and the CPU path runs
-/// exactly as it does today. The kernel and the CPU reference read the
-/// same table, so byte-identity never depends on which windows are kept.
+/// exactly as it does today.
 ///
 /// Cached against [`BUFFERS_CHANGED`]: rebuilt only when the map moves.
-pub(crate) fn range_table() -> Vec<(u64, u64, u64)> {
-    static CACHE: std::sync::Mutex<(u64, Vec<(u64, u64, u64)>)> =
-        std::sync::Mutex::new((0, Vec::new()));
+/// The registry lives in the same generation as its windows — a map built
+/// from one holds the `Arc`s directly, so a later rebuild cannot renumber
+/// what an in-flight map already dereferenced.
+#[derive(Default)]
+pub(crate) struct RangeTable {
+    /// `(start, end, gpu start, shadow index)` — sorted, non-overlapping.
+    pub(crate) entries: Vec<(u64, u64, u64, u32)>,
+    /// Index → the shadow itself.
+    pub(crate) shadows: Vec<Arc<Shadow>>,
+}
+
+pub(crate) fn range_table() -> RangeTable {
+    static CACHE: std::sync::Mutex<(u64, RangeTable)> = std::sync::Mutex::new((
+        0,
+        RangeTable {
+            entries: Vec::new(),
+            shadows: Vec::new(),
+        },
+    ));
     let generation = changes();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.0 == generation {
-        return cache.1.clone();
+        return RangeTable {
+            entries: cache.1.entries.clone(),
+            shadows: cache.1.shadows.clone(),
+        };
     }
     let map = buffers_read();
-    let mut entries: Vec<(u64, u64, u64)> = Vec::with_capacity(map.len());
+    // (lo, hi, gpu, shadow): the shadow rides along so the registry is
+    // built from the windows that SURVIVE the overlap filter below.
+    let mut found: Vec<(u64, u64, u64, Arc<Shadow>)> = Vec::with_capacity(map.len());
     for ((start, _), entry) in map.iter() {
         let Some(shadow) = &entry.shadow else { continue };
         // Both agree on: inside the entry AND inside the shadow's own
@@ -7769,7 +7792,7 @@ pub(crate) fn range_table() -> Vec<(u64, u64, u64)> {
         let lo = (*start).max(shadow.start);
         let hi = entry.end.min(shadow.start + shadow.len);
         if lo < hi {
-            entries.push((lo, hi, shadow.gpu(lo)));
+            found.push((lo, hi, shadow.gpu(lo), shadow.clone()));
         }
     }
     drop(map);
@@ -7777,11 +7800,11 @@ pub(crate) fn range_table() -> Vec<(u64, u64, u64)> {
     // overlaps are possible (two resources at one address). Against `find`
     // those are unanswerable promises: drop every window that touches
     // another, in either direction, and keep only the provable ones.
-    entries.sort_unstable_by_key(|&(lo, _, _)| lo);
-    let n = entries.len();
+    found.sort_unstable_by_key(|&(lo, _, _, _)| lo);
+    let n = found.len();
     let mut hi_before = vec![0u64; n];
     let mut hi = 0u64;
-    for (i, e) in entries.iter().enumerate() {
+    for (i, e) in found.iter().enumerate() {
         hi_before[i] = hi;
         hi = hi.max(e.1);
     }
@@ -7789,17 +7812,33 @@ pub(crate) fn range_table() -> Vec<(u64, u64, u64)> {
     let mut lo = u64::MAX;
     for i in (0..n).rev() {
         lo_after[i] = lo;
-        lo = lo.min(entries[i].0);
+        lo = lo.min(found[i].0);
     }
-    let kept: Vec<(u64, u64, u64)> = entries
-        .iter()
+    let kept: Vec<(u64, u64, u64, Arc<Shadow>)> = found
+        .into_iter()
         .enumerate()
-        .filter(|&(i, e)| e.0 >= hi_before[i] && e.1 <= lo_after[i])
-        .map(|(_, &e)| e)
+        .filter(|(i, e)| e.0 >= hi_before[*i] && e.1 <= lo_after[*i])
+        .map(|(_, e)| e)
+        .collect();
+    // The registry, in window order: the kernel's index is this position.
+    let mut shadows: Vec<Arc<Shadow>> = Vec::with_capacity(kept.len());
+    let entries: Vec<(u64, u64, u64, u32)> = kept
+        .into_iter()
+        .map(|(lo, hi, gpu, shadow)| {
+            let at = shadows.len() as u32;
+            shadows.push(shadow);
+            (lo, hi, gpu, at)
+        })
         .collect();
     cache.0 = generation;
-    cache.1 = kept;
-    cache.1.clone()
+    cache.1 = RangeTable {
+        entries: entries.clone(),
+        shadows: shadows.clone(),
+    };
+    RangeTable {
+        entries,
+        shadows,
+    }
 }
 
 /// Answers a thread remembers.

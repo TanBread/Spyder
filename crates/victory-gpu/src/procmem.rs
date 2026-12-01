@@ -191,6 +191,33 @@ fn heaps() -> (u64, u64, usize) {
     }
 }
 
+/// The layer's host-side heap as of the last census: the private pages at
+/// host addresses — "the layer's heap, stacks, the driver" — in bytes.
+/// 0 until the first walk finishes. The title's own memory at console
+/// addresses is NOT part of this number, and the ceiling never touches it.
+static HOST_HEAP: AtomicU64 = AtomicU64::new(0);
+
+/// The heap ceiling in bytes (`VICTORY_HEAP_LIMIT_MB`, default 4096 MB;
+/// `0` = off): the host-side heap crossing it runs the cleaners at the
+/// line instead of waiting for residency pressure or idle — which is how
+/// the heap ran to 24 GB between them. Read once.
+pub(crate) fn heap_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_LIMIT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4096)
+            .saturating_mul(1 << 20)
+    })
+}
+
+/// What the last census found the host-side heap at (bytes; 0 = no walk
+/// has finished yet, and the ceiling lies quiet until one has).
+pub(crate) fn host_heap() -> u64 {
+    HOST_HEAP.load(Relaxed)
+}
+
 /// Whether the line is made (`VICTORY_PROCESS_MEMORY=0`: not).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -251,6 +278,8 @@ fn log() {
         .iter()
         .map(|&(at, b, k)| format!("{at:#x} {} MB {}", mb(b), if k == Kind::Private { "private" } else { "mapped" }))
         .collect();
+    // The ceiling's number, fresh as the census that just walked it.
+    HOST_HEAP.store(census.private[1] as u64, Relaxed);
     tracing::info!(
         n = N.fetch_add(1, Relaxed) + 1,
         "process memory: {} MB private by the system ({} MB in memory), {} MB committed found by address in {} regions \
@@ -298,6 +327,19 @@ fn log() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The heap ceiling: the HOST-side heap only (the title's own memory
+    /// at console addresses is never part of it), default 4096 MB, and
+    /// `0` off. The env is read once — with it unset (as in tests) the
+    /// default is what runs.
+    #[test]
+    fn the_heap_ceiling_is_host_side_and_defaults_to_4gb() {
+        if std::env::var_os("VICTORY_HEAP_LIMIT_MB").is_some() {
+            return; // someone set it; the default has nothing to say
+        }
+        assert_eq!(crate::procmem::heap_limit(), 4096u64 << 20, "4 GB, host side");
+        assert_eq!(crate::procmem::host_heap(), 0, "quiet until the first census walk");
+    }
 
     fn region(base: usize, size: u64, kind: Kind) -> Region {
         Region { base, size, kind }

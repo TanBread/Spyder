@@ -149,8 +149,8 @@ fn worker(rx: Receiver<Arc<Pending>>) {
     let windows = crate::shadow::range_table();
     tracing::info!(
         "xlate: range table {} windows ({} KB) - payload stays identity until A2 flips",
-        windows.len(),
-        windows.len() * 24 / 1024
+        windows.entries.len(),
+        windows.entries.len() * 24 / 1024
     );
     let mut rw: Option<Rewriter> = match Rewriter::new() {
         Ok(mut r) => match r.set_table(&[], &masks) {
@@ -485,13 +485,18 @@ mod tests {
     fn the_range_table_is_sorted_non_overlapping_and_cached() {
         let a = crate::shadow::range_table();
         let b = crate::shadow::range_table();
-        assert_eq!(a, b, "same generation: the same table back");
-        for w in a.windows(2) {
+        assert_eq!(a.entries, b.entries, "same generation: the same windows back");
+        assert_eq!(a.shadows.len(), b.shadows.len(), "the registry rides along");
+        for w in a.entries.windows(2) {
             assert!(w[0].0 < w[0].1, "windows are real: {w:?}");
             assert!(
                 w[0].1 <= w[1].0,
                 "kept windows never touch or overlap: {w:?}"
             );
+        }
+        // Every index the table names must exist in the registry.
+        for &(_, _, _, at) in a.entries.iter() {
+            assert!((at as usize) < a.shadows.len(), "index in registry: {at}");
         }
     }
 }
