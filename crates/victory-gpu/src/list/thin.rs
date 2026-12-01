@@ -96,6 +96,130 @@ pub(crate) fn wanted() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1"))
 }
 
+/// Step B, piece 1 — THE WIRE: a chunk whose translator waits for the feed.
+///
+/// With `VICTORY_XLATE=1` a closed chunk goes to the feed (the GPU
+/// rewrites it, the CPU reference checks it — `xlate::shadow`) AND sits in
+/// the translator's queue as one of these; the translating thread takes the
+/// answer here. What the translator walks is the FEED'S ANSWER: the GPU's
+/// words when the oracle passed them byte for byte, the original when it
+/// did not (mismatch, GPU error, no feeder — the per-chunk fallback, so a
+/// wrong answer can only ever become the chunk the old path would have
+/// translated anyway).
+pub(crate) struct Pending {
+    /// The original chunk (the title's words).
+    pub(crate) words: Vec<u64>,
+    /// The feed's answer: filled once, taken once.
+    result: Mutex<Option<Vec<u64>>>,
+    /// Wakes the translating thread when the answer lands.
+    done: Condvar,
+}
+
+impl Pending {
+    pub(crate) fn new(words: Vec<u64>) -> Pending {
+        Pending {
+            words,
+            result: Mutex::new(None),
+            done: Condvar::new(),
+        }
+    }
+
+    /// The feed publishes its answer and wakes the translator.
+    pub(crate) fn give(&self, words: Vec<u64>) {
+        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(words);
+        self.done.notify_all();
+    }
+
+    /// The fallback answer: the original words.
+    pub(crate) fn give_original(&self) {
+        self.give(self.words.clone());
+    }
+
+    /// The translating thread waits for the feed's answer. `left` (the
+    /// recording was let go of) or a feeder stuck past ten seconds falls
+    /// back to the original — a wait is never forever, and a fallback is
+    /// never a failure to translate.
+    pub(crate) fn take(&self, left: impl Fn() -> bool) -> Vec<u64> {
+        let began = std::time::Instant::now();
+        let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(words) = guard.take() {
+                return words;
+            }
+            if left() {
+                return self.words.clone();
+            }
+            if began.elapsed() > std::time::Duration::from_secs(10) {
+                #[cfg(windows)]
+                crate::xlate::shadow::note_timeout();
+                return self.words.clone();
+            }
+            guard = self
+                .done
+                .wait_timeout(guard, std::time::Duration::from_millis(20))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Recycling (the recording dropped before anyone took it): the feed's
+    /// answer if it finished, the original otherwise. Never waits — a chunk
+    /// still in the queue has no waiter.
+    pub(crate) fn result_or_original(&self) -> Vec<u64> {
+        self.result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| self.words.clone())
+    }
+}
+
+/// A chunk in the translator's queue: itself (the switch off — the path as
+/// it always was) or waiting for the feed's answer (on — the wire).
+pub(crate) enum Fed {
+    Plain(Vec<u64>),
+    Waiting(Arc<Pending>),
+}
+
+impl Fed {
+    /// What the translator walks (waiting for the feed when waiting).
+    pub(crate) fn take(self, left: impl Fn() -> bool) -> Vec<u64> {
+        match self {
+            Fed::Plain(words) => words,
+            Fed::Waiting(p) => p.take(left),
+        }
+    }
+
+    /// The chunk's own words (the upload-box bookkeeping of a chunk that
+    /// was never translated).
+    pub(crate) fn words(&self) -> &[u64] {
+        match self {
+            Fed::Plain(words) => words,
+            Fed::Waiting(p) => &p.words,
+        }
+    }
+
+    /// Back to the words pool (the recording dropped): the feed's answer if
+    /// it finished, the original otherwise. Never waits.
+    pub(crate) fn into_words(self) -> Vec<u64> {
+        match self {
+            Fed::Plain(words) => words,
+            Fed::Waiting(p) => p.result_or_original(),
+        }
+    }
+}
+
+/// Where a closed chunk goes: to the translator itself (`VICTORY_XLATE`
+/// off — one branch, the path as it always was) or into the feed and back
+/// through [`Fed::Waiting`] (on — the wire, Step B piece 1).
+pub(crate) fn feed(words: Vec<u64>) -> Fed {
+    #[cfg(windows)]
+    if crate::xlate::on() {
+        return crate::xlate::shadow::offer(words);
+    }
+    Fed::Plain(words)
+}
+
 /// What a title list keeps: the recording being written and the words of it
 /// not handed over yet.
 #[derive(Default)]
@@ -245,17 +369,15 @@ impl Front {
         let words = std::mem::replace(&mut self.words, fresh);
         self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
-        // SHADOW (step A, VICTORY_XLATE=1): a copy of this closed chunk
-        // goes to the shadow pipeline for byte-comparison against the CPU
-        // reference. Enqueue only — never blocks this (the title's) thread;
-        // the switch is off by default, so this line costs nothing.
-        #[cfg(windows)]
-        if crate::xlate::on() {
-            crate::xlate::shadow::observe(&words);
-        }
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
+            // THE WIRE (step B piece 1, VICTORY_XLATE=1): the chunk enters
+            // the feed (GPU rewrite + oracle) and the translator's queue at
+            // once; the translating thread takes the feed's answer back
+            // through `Fed` — the GPU's words when the oracle passed them,
+            // the original when it did not. Off: the chunk itself, as
+            // always — this call is one branch.
+            inner.chunks.push_back(feed(words));
             inner.handed += 1;
             !std::mem::replace(&mut inner.scheduled, true)
         };
@@ -396,7 +518,7 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
+    chunks: VecDeque<Fed>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -451,17 +573,22 @@ impl Recording {
     fn run(&self) {
         loop {
             let take = std::time::Instant::now();
-            let (chunk, back) = {
+            let (fed, back) = {
                 let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
+                let Some(fed) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     return;
                 };
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                (fed, inner.back as This)
             };
+            // THE WIRE: what this thread walks is the feed's answer — the
+            // GPU's words when the oracle passed them. The wait is OURS
+            // (never the title's): bounded by the feed, and it falls back
+            // to the original if the recording was let go of.
+            let chunk = fed.take(|| self.abandoned.load(Acquire));
             phase(BOOK, take);
             let closed = self.translate_on(back, &chunk);
             let done = std::time::Instant::now();
@@ -570,10 +697,17 @@ impl Drop for Recording {
         // BUGFIX: the chunks not translated yet name work and upload blocks
         // ([`take_boxes`]); those in `kept` were translated, and their
         // blocks were taken out of them there.
-        for chunk in &inner.chunks {
-            take_boxes(chunk);
+        for fed in &inner.chunks {
+            take_boxes(fed.words());
         }
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(
+            inner
+                .chunks
+                .drain(..)
+                .map(Fed::into_words)
+                .chain(std::mem::take(&mut inner.kept))
+                .collect(),
+        );
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.

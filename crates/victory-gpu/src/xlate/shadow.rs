@@ -1,34 +1,45 @@
-//! Step A — SHADOW MODE: the pipeline watches real traffic.
+//! Step B, piece 1 — THE WIRE: what the translator walks is the feed's
+//! answer.
 //!
-//! Observation only: the game's translator runs untouched; beside it, every
-//! closed chunk goes through OUR pipeline (GPU rewrite) and the CPU
-//! reference ([`rewrite_cpu`]) on the SAME input, and the two answers are
-//! byte-compared. The game never reads anything produced here — the only
-//! output is counters on the frame line, whose bar is `mismatches = 0`.
+//! With `VICTORY_XLATE=1`, a closed chunk goes two ways at once: into the
+//! feed queue here (the GPU rewrites it, the CPU reference [`rewrite_cpu`]
+//! checks it) and into the translator's queue as a [`Pending`] — and the
+//! TRANSLATING thread takes the answer back through it:
+//!
+//! * **oracle passed (byte-identical)** → the GPU's words are what the
+//!   translator walks — the GPU translates for real, from this commit on;
+//! * **mismatch / GPU error / no feeder** → the ORIGINAL words (the
+//!   per-chunk fallback): a wrong answer can only ever become the chunk
+//!   the old path would have translated anyway.
 //!
 //! Contracts (the user's rules, executable):
-//! * **never blocks the game** — [`observe`] only enqueues (`try_send`);
-//!   a full queue drops the chunk and COUNTS it (`dropped`), never waits;
-//! * **fail-soft** — no `unwrap`/`expect` anywhere: a dead device or a
-//!   failed run counts `errors` and the worker keeps draining;
+//! * **never blocks the title** — [`offer`] only enqueues (`try_send`); a
+//!   full queue = fallback to the original + a counted `dropped`; the wait
+//!   happens on OUR translating thread, never the recording thread;
+//! * **fail-soft** — no `unwrap`/`expect` anywhere: a dead device fills
+//!   every pending with the original and counts `errors`; the worker keeps
+//!   draining;
 //! * **off the frame's cores** — the worker is bulk work, placed by
 //!   [`crate::cores::keep_off_the_frames_cores`] (core doctrine);
-//! * **switch** — everything behind `VICTORY_XLATE=1` (default OFF); the
-//!   hooks in `list\thin.rs` check [`super::on`] before calling in.
+//! * **switch** — everything behind `VICTORY_XLATE=1` (default OFF); off,
+//!   every chunk is `Fed::Plain` and nothing in this file runs.
 //!
-//! A1 (this stage): the address table is EMPTY on both sides — every
-//! address is a miss, untouched — so this stage proves the WALK (headers,
-//! argc, blob records, boundaries) on REAL record shapes. A2 swaps in the
-//! real table and the lookups get proven too.
+//! A1 (now): the address table is EMPTY on both sides — every address a
+//! miss, untouched — so the wire carries the IDENTITY payload while the
+//! plumbing proves itself live. A2 swaps in the real table and the GPU's
+//! words start differing from the originals — through this same wire.
 
 use super::rewrite::{real_masks, rewrite_cpu, Rewriter};
+use crate::list::thin::{Fed, Pending};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-/// Chunks the game may queue before the shadow falls behind (dropped and
-/// counted — one frame of chunks is ~435, so this is a frame of slack).
+/// Chunks the feed may queue before it falls behind (the pending is then
+/// filled with the original right here — counted `dropped`, never a wait
+/// on the title's thread; one frame of chunks is ~435, so this is a frame
+/// of slack).
 const QUEUE: usize = 512;
 
 /// Chunks per GPU dispatch. Batching matters: the fixed cost (~0.33 ms) is
@@ -42,6 +53,8 @@ const LOG_FIRST: u64 = 8;
 pub(crate) struct Tally {
     chunks: AtomicU64,
     words: AtomicU64,
+    /// The GPU's words walked the translator (the wire doing its job).
+    fed: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     mismatches: AtomicU64,
@@ -57,6 +70,7 @@ impl Tally {
         Tally {
             chunks: AtomicU64::new(0),
             words: AtomicU64::new(0),
+            fed: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             mismatches: AtomicU64::new(0),
@@ -71,64 +85,74 @@ impl Tally {
 
 static TALLY: Tally = Tally::new();
 
-/// The hook (`list\thin.rs`, chunk closed): enqueue a copy for the shadow
-/// worker. NEVER blocks, NEVER panics — the caller is the title's
-/// recording thread.
-pub(crate) fn observe(words: &[u64]) {
+/// The hook (`list\thin.rs`, chunk closed): the chunk enters the feed and
+/// the translator's queue at once. NEVER blocks, NEVER panics — the caller
+/// is the title's recording thread. Any refusal (no worker, full queue)
+/// fills the pending with the original HERE, so the translator's wait is
+/// answered before it begins.
+pub(crate) fn offer(words: Vec<u64>) -> Fed {
+    let pending = Arc::new(Pending::new(words));
     let Some(tx) = sender() else {
         // Switch on but the worker could not be made (spawn failed once —
         // counted at init); every chunk after is an error, not silence.
         TALLY.errors.fetch_add(1, Ordering::Relaxed);
-        return;
+        pending.give_original();
+        return Fed::Waiting(pending);
     };
-    match tx.try_send(words.to_vec()) {
-        Ok(()) => {}
+    match tx.try_send(pending.clone()) {
+        Ok(()) => Fed::Waiting(pending),
         Err(TrySendError::Full(_)) => {
             TALLY.dropped.fetch_add(1, Ordering::Relaxed);
+            pending.give_original();
+            Fed::Waiting(pending)
         }
         Err(TrySendError::Disconnected(_)) => {
             TALLY.errors.fetch_add(1, Ordering::Relaxed);
+            pending.give_original();
+            Fed::Waiting(pending)
         }
     }
 }
 
 /// The worker's channel, created (and the thread spawned) on first use.
-fn sender() -> &'static Option<SyncSender<Vec<u64>>> {
-    static S: OnceLock<Option<SyncSender<Vec<u64>>>> = OnceLock::new();
+fn sender() -> &'static Option<SyncSender<Arc<Pending>>> {
+    static S: OnceLock<Option<SyncSender<Arc<Pending>>>> = OnceLock::new();
     S.get_or_init(|| {
         if !super::on() {
             return None;
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
         match std::thread::Builder::new()
-            .name("xlate-shadow".into())
+            .name("xlate-feed".into())
             .spawn(move || worker(rx))
         {
             Ok(_) => Some(tx),
             Err(e) => {
-                tracing::error!("xlate-shadow: thread spawn failed: {e}");
+                tracing::error!("xlate: feed thread spawn failed: {e}");
                 None
             }
         }
     })
 }
 
-/// The shadow worker: bulk work, off the frame's cores. Batches arriving
-/// chunks (fixed cost is per dispatch) and checks each batch against the
-/// CPU reference. A dead GPU drains the queue and counts — never stalls.
-fn worker(rx: Receiver<Vec<u64>>) {
-    crate::cores::keep_off_the_frames_cores("xlate-shadow");
+/// The feed worker: bulk work, off the frame's cores. Batches arriving
+/// chunks (fixed cost is per dispatch), runs GPU + CPU reference over the
+/// batch, and fills every pending with the answer. A dead GPU fills with
+/// the original and counts — a translator is never left waiting (the
+/// ten-second fallback in `Pending::take` is the backstop, not the path).
+fn worker(rx: Receiver<Arc<Pending>>) {
+    crate::cores::keep_off_the_frames_cores("xlate-feed");
     let masks = real_masks();
     let mut rw: Option<Rewriter> = match Rewriter::new() {
         Ok(mut r) => match r.set_table(&[], &masks) {
             Ok(()) => Some(r),
             Err(e) => {
-                tracing::error!("xlate-shadow: table upload failed: {e:?}");
+                tracing::error!("xlate: table upload failed: {e:?}");
                 None
             }
         },
         Err(e) => {
-            tracing::error!("xlate-shadow: no device: {e:?}");
+            tracing::error!("xlate: no device: {e:?}");
             None
         }
     };
@@ -136,24 +160,27 @@ fn worker(rx: Receiver<Vec<u64>>) {
         TALLY.errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    let mut batch: Vec<Vec<u64>> = Vec::with_capacity(MAX_BATCH);
+    let mut batch: Vec<Arc<Pending>> = Vec::with_capacity(MAX_BATCH);
     loop {
         // Block for the first chunk, then take whatever else has piled up:
         // one dispatch per batch, not per chunk.
         let first = match rx.recv() {
-            Ok(w) => w,
+            Ok(p) => p,
             Err(_) => break, // all senders gone: process lifetime ended
         };
         batch.push(first);
         while batch.len() < MAX_BATCH {
             match rx.try_recv() {
-                Ok(w) => batch.push(w),
+                Ok(p) => batch.push(p),
                 Err(_) => break,
             }
         }
         match &mut rw {
             Some(r) => check(r, &masks, &batch),
             None => {
+                for p in &batch {
+                    p.give_original();
+                }
                 TALLY.errors.fetch_add(batch.len() as u64, Ordering::Relaxed);
             }
         }
@@ -161,14 +188,17 @@ fn worker(rx: Receiver<Vec<u64>>) {
     }
 }
 
-/// One batch: GPU vs CPU reference on identical input. Any divergence —
-/// words OR hit/miss tallies — is a mismatch (the exam failing).
-fn check(rw: &mut Rewriter, masks: &[u64], batch: &[Vec<u64>]) {
+/// One batch: GPU vs CPU reference on identical input — then THE WIRE:
+/// each pending gets the GPU's words when the two answers are byte-equal
+/// (`fed`), the original when they are not (the fallback). Counters move
+/// BEFORE the give, so a translator waking on `give` sees a true count.
+fn check(rw: &mut Rewriter, masks: &[u64], batch: &[Arc<Pending>]) {
+    let words: Vec<Vec<u64>> = batch.iter().map(|p| p.words.clone()).collect();
     let t0 = Instant::now();
-    let gpu = rw.run(batch);
+    let gpu = rw.run(&words);
     let gpu_us = t0.elapsed().as_micros() as u64;
     let t1 = Instant::now();
-    let (want, want_stats) = rewrite_cpu(batch, &[], masks);
+    let (want, want_stats) = rewrite_cpu(&words, &[], masks);
     let ref_us = t1.elapsed().as_micros() as u64;
     TALLY.gpu_us.fetch_add(gpu_us, Ordering::Relaxed);
     TALLY.ref_us.fetch_add(ref_us, Ordering::Relaxed);
@@ -179,10 +209,16 @@ fn check(rw: &mut Rewriter, masks: &[u64], batch: &[Vec<u64>]) {
             TALLY.hits.fetch_add(got_stats.hits, Ordering::Relaxed);
             TALLY.misses.fetch_add(got_stats.misses, Ordering::Relaxed);
             if got_stats != want_stats {
+                // The tallies disagree: the two sides did not do the same
+                // calculation — nothing from this batch may be fed.
                 TALLY.mismatches.fetch_add(1, Ordering::Relaxed);
                 report(&format!(
                     "tally: gpu {got_stats:?} vs cpu {want_stats:?}"
                 ));
+                for p in batch {
+                    p.give_original();
+                }
+                return;
             }
             if got.len() != want.len() {
                 TALLY.mismatches.fetch_add(1, Ordering::Relaxed);
@@ -191,24 +227,39 @@ fn check(rw: &mut Rewriter, masks: &[u64], batch: &[Vec<u64>]) {
                     got.len(),
                     want.len()
                 ));
+                for p in batch {
+                    p.give_original();
+                }
+                return;
             }
-            for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            for (i, p) in batch.iter().enumerate() {
+                let (g, w) = (&got[i], &want[i]);
                 TALLY.words.fetch_add(g.len() as u64, Ordering::Relaxed);
-                if let Some(at) = differs(g, w) {
-                    TALLY.mismatches.fetch_add(1, Ordering::Relaxed);
-                    report(&format!(
-                        "chunk {i} word {at}: gpu {:#018x} vs cpu {:#018x} (lens {}/{})",
-                        g.get(at).copied().unwrap_or(0),
-                        w.get(at).copied().unwrap_or(0),
-                        g.len(),
-                        w.len()
-                    ));
+                match differs(g, w) {
+                    None => {
+                        TALLY.fed.fetch_add(1, Ordering::Relaxed);
+                        p.give(g.clone());
+                    }
+                    Some(at) => {
+                        TALLY.mismatches.fetch_add(1, Ordering::Relaxed);
+                        report(&format!(
+                            "chunk {i} word {at}: gpu {:#018x} vs cpu {:#018x} (lens {}/{})",
+                            g.get(at).copied().unwrap_or(0),
+                            w.get(at).copied().unwrap_or(0),
+                            g.len(),
+                            w.len()
+                        ));
+                        p.give_original();
+                    }
                 }
             }
         }
         Err(e) => {
             TALLY.errors.fetch_add(batch.len() as u64, Ordering::Relaxed);
             report(&format!("run failed: {e:?}"));
+            for p in batch {
+                p.give_original();
+            }
         }
     }
 }
@@ -226,70 +277,100 @@ fn differs(got: &[u64], want: &[u64]) -> Option<usize> {
 fn report(detail: &str) {
     let n = TALLY.logged.fetch_add(1, Ordering::Relaxed);
     if n < LOG_FIRST {
-        tracing::warn!("xlate-shadow MISMATCH #{}: {detail}", n + 1);
+        tracing::warn!("xlate MISMATCH #{}: {detail}", n + 1);
         if n + 1 == LOG_FIRST {
-            tracing::warn!("xlate-shadow: further mismatches counted, not logged");
+            tracing::warn!("xlate: further mismatches counted, not logged");
         }
     }
 }
 
+/// A translator's wait timed out (the feeder stuck): counted — that chunk
+/// already fell back to its original words in `Pending::take`.
+#[cfg(windows)]
+pub(crate) fn note_timeout() {
+    TALLY.errors.fetch_add(1, Ordering::Relaxed);
+    tracing::error!("xlate: feed wait timed out - the chunk fell back to its original words");
+}
+
 /// The frame line (called from `queue::behind_line`, self-gated on the
-/// switch). The bar: `MISMATCHES 0, errors 0, dropped 0` — forever.
+/// switch). The bar: `FED = chunks` (everything the GPU's answer drove),
+/// `fell back 0, errors 0, dropped 0` — forever.
 pub(crate) fn line(frames: f64) {
     if !super::on() {
         return;
     }
     let per = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
+    let chunks = per(&TALLY.chunks);
     let mismatches = per(&TALLY.mismatches);
     let errors = per(&TALLY.errors);
+    let fed = per(&TALLY.fed);
     tracing::info!(
-        "xlate-shadow (VICTORY_XLATE): {:.0} chunks, {:.0} words a frame; gpu {:.1} ms, ref {:.1} ms; hits {:.0}, misses {:.0}; MISMATCHES {:.0}, errors {:.0}, dropped {:.0}",
-        per(&TALLY.chunks),
+        "xlate (VICTORY_XLATE): {:.0} chunks, {:.0} words a frame; gpu {:.1} ms, ref {:.1} ms; hits {:.0}, misses {:.0}; FED {:.0}, fell back {:.0}, errors {:.0}, dropped {:.0}",
+        chunks,
         per(&TALLY.words),
         per(&TALLY.gpu_us) / 1000.0,
         per(&TALLY.ref_us) / 1000.0,
         per(&TALLY.hits),
         per(&TALLY.misses),
+        fed,
         mismatches,
         errors,
         per(&TALLY.dropped),
     );
-    if mismatches > 0.0 || errors > 0.0 {
+    if chunks > 0.0 && fed < chunks {
         tracing::warn!(
-            "xlate-shadow: NOT CLEAN — the GPU's answer must NOT be trusted yet"
+            "xlate: NOT CLEAN - {:.0} of {:.0} chunks fell back; the GPU's answer is not trusted yet",
+            chunks - fed,
+            chunks
         );
+    }
+    if mismatches > 0.0 || errors > 0.0 {
+        tracing::warn!("xlate: mismatches/errors above - the fallback carried those chunks");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::list::thin::{Fed, Pending, feed};
     use crate::xlate::rewrite::real_masks;
 
-    /// The shadow's core (`check` — the exact function the worker runs) on
-    /// known-good data: GPU == CPU, so nothing may be counted as a
-    /// mismatch. This is the exam passing, wired.
+    /// The feed's core (`check` — the exact function the worker runs) on
+    /// known-good data: GPU == CPU, so every pending is FED the GPU's
+    /// words (which, with the identity payload, are the chunk itself) and
+    /// nothing counts as a mismatch.
     #[test]
-    fn the_shadow_check_counts_nothing_when_answers_agree() {
+    fn the_feed_check_feds_and_counts_nothing_wrong() {
         let masks = real_masks();
         let mut rw = Rewriter::new().expect("rewrite device");
         rw.set_table(&[], &masks).expect("table");
         let mismatches_before = TALLY.mismatches.load(Ordering::Relaxed);
-        let chunks_before = TALLY.chunks.load(Ordering::Relaxed);
-        let batch = vec![
+        let fed_before = TALLY.fed.load(Ordering::Relaxed);
+        let originals = vec![
             vec![7u64 | (2 << 16), 5, 0x1234_5678],
             vec![10u64 | (4 << 16), 1, 2, 3, 4],
             vec![12u64], // header-only
         ];
+        let batch: Vec<Arc<Pending>> = originals
+            .iter()
+            .map(|w| Arc::new(Pending::new(w.clone())))
+            .collect();
         check(&mut rw, &masks, &batch);
+        for (p, orig) in batch.iter().zip(&originals) {
+            assert_eq!(
+                &p.result_or_original(),
+                orig,
+                "identity payload: the fed answer is the chunk itself"
+            );
+        }
+        assert!(
+            TALLY.fed.load(Ordering::Relaxed) >= fed_before + 3,
+            "every agreeing chunk is FED (counters are shared with the worker thread, hence >="
+        );
         assert_eq!(
             TALLY.mismatches.load(Ordering::Relaxed),
             mismatches_before,
             "identical answers must not count mismatches"
-        );
-        assert!(
-            TALLY.chunks.load(Ordering::Relaxed) >= chunks_before + 3,
-            "every checked chunk is counted (worker threads may add more — shared counters)"
         );
     }
 
@@ -303,54 +384,56 @@ mod tests {
         assert_eq!(differs(&[1, 2, 3], &[1, 2]), Some(2));
     }
 
-    /// With the switch OFF (the test process default), the sender is never
-    /// made: the hook in `hand_over` checks `on()` first, and even a
-    /// direct call fails soft (counts an error, never panics, never
-    /// spawns). This is the "boots safe" guarantee at the shadow level.
+    /// With the switch OFF (the test process default), a closed chunk goes
+    /// to the translator itself — `Plain`, no queue, no worker, no
+    /// counters. This is the "boots safe" guarantee at the wire level.
     #[test]
-    fn the_shadow_is_dormant_unless_asked_for() {
+    fn the_wire_is_dormant_unless_asked_for() {
         if std::env::var_os("VICTORY_XLATE").is_some() {
             return; // someone armed it; nothing to assert
         }
         assert!(!crate::xlate::on(), "switch must be off by default");
-        // A direct observe() with no worker: fail-soft, counted, no panic.
-        let errors_before = TALLY.errors.load(Ordering::Relaxed);
-        observe(&[1u64, 2, 3]);
-        assert!(
-            TALLY.errors.load(Ordering::Relaxed) > errors_before,
-            "no worker: the chunk is counted as an error, never lost silently"
+        match feed(vec![1u64, 2, 3]) {
+            Fed::Plain(words) => assert_eq!(words, vec![1u64, 2, 3]),
+            Fed::Waiting(_) => panic!("the switch is off: no feed, no waiting"),
+        }
+        assert_eq!(
+            TALLY.chunks.load(Ordering::Relaxed),
+            0,
+            "nothing was fed with the switch off"
         );
     }
 
-    /// THE FULL LOOP, armed (`VICTORY_XLATE=1`): observe() → queue →
-    /// worker thread → GPU rewrite → byte-compare vs CPU reference →
-    /// counters. Skips when the switch is off; when armed, the exam must
-    /// pass: chunks arrive, mismatches stay at zero.
+    /// THE WIRE, armed (`VICTORY_XLATE=1`): offer -> queue -> worker ->
+    /// GPU + reference -> the rendezvous answer. The identity payload
+    /// means every answer equals the original — and every chunk counts as
+    /// FED. Skips when the switch is off (the dormant test covers that).
     #[test]
-    fn the_armed_shadow_observes_chunks_and_finds_no_mismatch() {
+    fn the_armed_wire_feds_every_chunk_with_no_mismatch() {
         if std::env::var_os("VICTORY_XLATE").is_none() {
             return; // not armed: the dormant test above covers this case
         }
         let mismatches_before = TALLY.mismatches.load(Ordering::Relaxed);
-        let chunks_before = TALLY.chunks.load(Ordering::Relaxed);
+        let fed_before = TALLY.fed.load(Ordering::Relaxed);
         let errors_before = TALLY.errors.load(Ordering::Relaxed);
 
-        // Real-shaped chunks: address op, plain op, header-only.
-        observe(&[7u64 | (2 << 16), 5, 0x1234_5678]);
-        observe(&[19u64 | (4 << 16), 1, 2, 3, 4]);
-        observe(&[10u64 | (4 << 16), 9, 8, 7, 6]);
-
-        // The worker is async (batched); give it a few seconds.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while TALLY.chunks.load(Ordering::Relaxed) < chunks_before + 3
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::yield_now();
+        let originals = vec![
+            vec![7u64 | (2 << 16), 5, 0x1234_5678],
+            vec![19u64 | (4 << 16), 1, 2, 3, 4],
+            vec![10u64 | (4 << 16), 9, 8, 7, 6],
+        ];
+        let feds: Vec<Fed> = originals.iter().map(|w| feed(w.clone())).collect();
+        for (fed, orig) in feds.into_iter().zip(&originals) {
+            // The rendezvous: this waits for the feeder's answer.
+            assert_eq!(
+                fed.take(|| false),
+                *orig,
+                "identity payload: the fed words are the chunk itself"
+            );
         }
-
         assert!(
-            TALLY.chunks.load(Ordering::Relaxed) >= chunks_before + 3,
-            "every observed chunk must reach the exam (counters are shared with the worker thread, hence >="
+            TALLY.fed.load(Ordering::Relaxed) >= fed_before + 3,
+            "every chunk fed (counters are shared with the worker thread, hence >="
         );
         assert_eq!(
             TALLY.mismatches.load(Ordering::Relaxed),
@@ -361,6 +444,27 @@ mod tests {
             TALLY.errors.load(Ordering::Relaxed),
             errors_before,
             "no errors on the armed path"
+        );
+    }
+
+    /// The rendezvous itself: the answer arrives from another thread and
+    /// the translator takes it; an abandoned recording never waits — the
+    /// original comes back at once.
+    #[test]
+    fn the_feed_rendezvous_delivers_and_abandonment_falls_back() {
+        let p = Arc::new(Pending::new(vec![1u64, 2, 3]));
+        let q = p.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            q.give(vec![4u64, 5, 6]);
+        });
+        assert_eq!(p.take(|| false), vec![4u64, 5, 6], "the feed's answer wins");
+
+        let abandoned = Arc::new(Pending::new(vec![7u64]));
+        assert_eq!(
+            abandoned.take(|| true),
+            vec![7u64],
+            "abandoned: no wait, the original back at once"
         );
     }
 }

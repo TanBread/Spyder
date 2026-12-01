@@ -435,9 +435,10 @@ pub(crate) mod highway;
 #[cfg(windows)]
 pub(crate) mod rewrite;
 
-// Step A — SHADOW MODE: beside the real translator, every closed chunk is
-// run through the pipeline and byte-compared against the CPU reference.
-// Observation only; `VICTORY_XLATE=1` (default OFF) arms it.
+// Step B piece 1 — THE WIRE: every closed chunk (VICTORY_XLATE=1) goes to
+// the feed (GPU rewrite + oracle) and the translator walks the feed's
+// answer — the GPU's words when the oracle passed, the original when it
+// did not (per-chunk fallback). Default OFF: every chunk is Fed::Plain.
 #[cfg(windows)]
 pub(crate) mod shadow;
 
