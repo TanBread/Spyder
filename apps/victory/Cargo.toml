@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# The executable ships as Spyder (the fork's own identity); the package stays
+# "victory" so every crate reference and `-p victory` build keeps working.
+[[bin]]
+name = "spyder"
+path = "src/main.rs"
+
 [dependencies]
 victory-core.workspace = true
 victory-pe.workspace = true

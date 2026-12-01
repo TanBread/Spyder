@@ -602,6 +602,9 @@ pub(crate) fn behind_line(frames: f64) {
         crate::list::thin::line(frames);
         behind::line(frames);
     }
+    // SHADOW (step A): the pipeline's counters join the frame line —
+    // self-gated on VICTORY_XLATE, silent when the switch is off.
+    crate::xlate::shadow::line(frames);
 }
 
 /// Whether each queue's submissions are counted for the frame-rate line

@@ -169,6 +169,10 @@ mod facewatch;
 mod watch;
 #[cfg(windows)]
 mod texback;
+// GPU translation spike scaffolding (steps 16-17); dormant behind
+// VICTORY_XLATE (default OFF) — see xlate/mod.rs.
+#[cfg(windows)]
+mod xlate;
 
 #[cfg(windows)]
 pub use host::on_failure;

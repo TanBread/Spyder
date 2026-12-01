@@ -245,6 +245,14 @@ impl Front {
         let words = std::mem::replace(&mut self.words, fresh);
         self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
+        // SHADOW (step A, VICTORY_XLATE=1): a copy of this closed chunk
+        // goes to the shadow pipeline for byte-comparison against the CPU
+        // reference. Enqueue only — never blocks this (the title's) thread;
+        // the switch is off by default, so this line costs nothing.
+        #[cfg(windows)]
+        if crate::xlate::on() {
+            crate::xlate::shadow::observe(&words);
+        }
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
